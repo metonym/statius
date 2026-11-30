@@ -1,0 +1,67 @@
+// Downloads a pinned browser build into the cache and unpacks it, once:
+// a finished install leaves a marker file, and an interrupted one leaves
+// only a temporary folder the next install replaces.
+
+import {
+  existsSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  browserBuild,
+  type BrowserName,
+  browsersDirectory,
+} from "./browsers.ts";
+
+const MARKER = "INSTALLATION_COMPLETE";
+
+export interface InstallResult {
+  readonly browser: BrowserName;
+  readonly path: string;
+  /** False when the build was already there. */
+  readonly downloaded: boolean;
+}
+
+/** Installs `name` unless it is already installed, and returns where. */
+export async function installBrowser(
+  name: BrowserName,
+): Promise<InstallResult> {
+  const build = browserBuild(name);
+  const root = browsersDirectory();
+  const target = join(root, build.folder);
+  if (existsSync(join(target, MARKER)))
+    return { browser: name, path: target, downloaded: false };
+
+  mkdirSync(root, { recursive: true });
+  const archive = join(tmpdir(), `statius-${build.folder}-${process.pid}.zip`);
+  const response = await fetch(build.url);
+  if (!response.ok)
+    throw new Error(`download ${build.url}: HTTP ${response.status}`);
+  const expected = Number(response.headers.get("content-length") ?? 0);
+  const bytes = await Bun.write(archive, response);
+  if (expected && bytes !== expected)
+    throw new Error(`download ${build.url}: ${bytes} of ${expected} bytes`);
+
+  // Unpack beside the target, then rename it into place, so a target
+  // folder is either complete or absent.
+  const staging = `${target}.partial-${process.pid}`;
+  rmSync(staging, { recursive: true, force: true });
+  mkdirSync(staging, { recursive: true });
+  const unzip = Bun.spawnSync(["unzip", "-q", "-o", archive, "-d", staging], {
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  rmSync(archive, { force: true });
+  if (unzip.exitCode !== 0) {
+    rmSync(staging, { recursive: true, force: true });
+    throw new Error(`unzip ${build.url}: ${unzip.stderr.toString().trim()}`);
+  }
+  writeFileSync(join(staging, MARKER), "");
+  rmSync(target, { recursive: true, force: true });
+  renameSync(staging, target);
+  return { browser: name, path: target, downloaded: true };
+}

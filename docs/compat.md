@@ -1,0 +1,77 @@
+# Differences from Playwright
+
+statius runs `@playwright/test` files under `bun test`.
+Where bun test or the browsers work differently, it does what follows.
+
+## The runner
+
+- **Skips at run time pass.**
+  bun test can't mark a running test skipped,
+  so `test.skip(condition)` inside a test or a `beforeEach` ends it as a
+  pass and prints `(skip) <title path>: <reason>`.
+  A skip a `describe` or `beforeAll` decides is a real skip.
+- **`test.fail` is a skip.**
+  bun test has no expected failure.
+- **Timeouts are fixed when a test registers.**
+  `test.setTimeout` and `test.slow()` in a `describe` apply to the tests
+  after them; inside a test, `testInfo.setTimeout` does nothing.
+  `STATIUS_TEST_TIMEOUT` sets the default, 30 s.
+- **`testInfo.retry` is 0.**
+  bun test's `--retry` doesn't say which attempt runs.
+- **Fixtures set up eagerly, in the order `extend` declared them.**
+  A `worker` fixture lives for the file, the nearest scope bun test has.
+- **Files run on fresh modules.**
+  `statius test` always passes `--parallel`,
+  which gives each file its own module state.
+
+## The browsers
+
+- **One Chromium per worker,** reused by its files,
+  with a fresh context per test.
+  A watchdog stops it when the worker exits.
+- **WebKit starts once per file:** bun test stops the processes a file
+  leaves running.
+- **`newCDPSession` needs Chromium,** as in Playwright.
+  Its `send` returns what the caller names,
+  `send<{ nodes: AXNode[] }>("Accessibility.getFullAXTree")`, since
+  statius doesn't ship the protocol's types.
+- **`javaScriptEnabled: false`** stops the page's scripts;
+  statius's own calls still run.
+- **`evaluateHandle` isn't supported.**
+  Return a value instead.
+- **Firefox isn't supported.**
+
+## Config
+
+There is no `playwright.config.ts`.
+`defineConfig` returns its argument so an old config still loads,
+but statius reads its settings from `statius test`'s flags:
+`--base-url` for `use.baseURL`, `--serve` for `webServer`,
+`--workers` for `workers`, and bun test's own `--retry` and `--shard`.
+
+## Not implemented yet
+
+Each throws or is absent until it lands:
+
+- **Visual comparison:** `toHaveScreenshot`, `toMatchSnapshot`.
+  `page.screenshot()` and `locator.screenshot()` work.
+- **Network:** `request` and `response` events, `waitForRequest`,
+  `waitForResponse`, `context.route`, `routeFromHAR`,
+  `setExtraHTTPHeaders`, the `request` fixture (`APIRequestContext`).
+  `page.route` works.
+- **Frames:** `page.frames()`, `mainFrame()`, `frame()`;
+  `frameLocator` and `contentFrame()` work.
+- **More pages:** `popup` events and `opener()`;
+  `context.newPage()` works.
+- **Page events:** `download`, `websocket`, `worker`.
+- **Calls into the test:** `exposeFunction`,
+  `exposeBinding`, `addLocatorHandler`.
+- **Actions:** `dragTo`, `dragAndDrop`;
+  `page.mouse` can drag step by step.
+- **Context options:** `storageState`, `userAgent`, `geolocation`,
+  `httpCredentials`, `extraHTTPHeaders`, `ignoreHTTPSErrors`,
+  `bypassCSP`, `serviceWorkers`, `testIdAttribute`.
+- **Assertions:** `expect.extend`.
+- **Artifacts:** traces, video, `page.pdf()`, JS and CSS coverage.
+- **Tooling:** UI mode, codegen, the HTML reporter;
+  bun test's console and JUnit reporters stand in.

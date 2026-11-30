@@ -1,0 +1,224 @@
+// What the engine needs from a browser, so one engine drives Chromium
+// over CDP and WebKit over its inspector pipe. Every coordinate is in
+// CSS pixels of the page's viewport.
+
+export interface Viewport {
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface Box extends Viewport {
+  readonly x: number;
+  readonly y: number;
+}
+
+export type ColorScheme = "light" | "dark" | "no-preference";
+export type ReducedMotion = "reduce" | "no-preference";
+export type ForcedColors = "active" | "none";
+export type Contrast = "more" | "no-preference";
+
+/** Media emulation; `null` turns a feature's emulation off. */
+export interface MediaState {
+  readonly media: "screen" | "print" | null;
+  readonly colorScheme: ColorScheme | null;
+  readonly reducedMotion: ReducedMotion | null;
+  readonly forcedColors: ForcedColors | null;
+  readonly contrast: Contrast | null;
+}
+
+export type MouseButton = "left" | "right" | "middle";
+
+/**
+ * Modifier keys held, as CDP's bit field:
+ * Alt 1, Control 2, Meta 4, Shift 8.
+ */
+type ModifierBits = number;
+
+export type MouseInput =
+  | {
+      readonly type: "move" | "down" | "up";
+      readonly x: number;
+      readonly y: number;
+      readonly button: MouseButton | "none";
+      /** Buttons held after the event: left 1, right 2, middle 4. */
+      readonly buttons: number;
+      readonly clickCount: number;
+      readonly modifiers: ModifierBits;
+    }
+  | {
+      readonly type: "wheel";
+      readonly x: number;
+      readonly y: number;
+      readonly deltaX: number;
+      readonly deltaY: number;
+      readonly modifiers: ModifierBits;
+    };
+
+export interface KeyInput {
+  readonly type: "down" | "up";
+  readonly key: string;
+  readonly code: string;
+  readonly keyCode: number;
+  /** The text a down event inserts; absent for a key that inserts none. */
+  readonly text?: string;
+  readonly location: number;
+  readonly modifiers: ModifierBits;
+  readonly autoRepeat: boolean;
+  /** macOS editing commands (`selectAll`), which synthesized keys skip. */
+  readonly commands: readonly string[];
+}
+
+export type WaitUntil = "load" | "domcontentloaded" | "commit";
+
+export interface RouteRequest {
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly postData: string | null;
+}
+
+export type RouteDecision =
+  | { readonly kind: "continue" }
+  | { readonly kind: "abort" }
+  | {
+      readonly kind: "fulfill";
+      readonly status: number;
+      readonly headers: Readonly<Record<string, string>>;
+      readonly body: Uint8Array;
+    };
+
+export interface DialogEvent {
+  readonly type: "alert" | "confirm" | "prompt" | "beforeunload";
+  readonly message: string;
+  readonly defaultValue: string;
+}
+
+export interface FileChooserEvent {
+  readonly multiple: boolean;
+  /** Sets the input's files and fires its input and change events. */
+  setFiles(files: readonly FilePayload[]): Promise<void>;
+}
+
+export interface FilePayload {
+  readonly name: string;
+  readonly mimeType: string;
+  readonly buffer: Uint8Array;
+}
+
+export interface ConsoleEvent {
+  readonly type: string;
+  readonly text: string;
+}
+
+/** Events a page reports; `detached` once the browser closed it. */
+export interface PageEvents {
+  console: ConsoleEvent;
+  pageerror: Error;
+  dialog: DialogEvent;
+  filechooser: FileChooserEvent;
+  url: string;
+  detached: undefined;
+}
+
+export type PageListener<K extends keyof PageEvents> = (
+  payload: PageEvents[K],
+) => void;
+
+/** The driver's own protocol, for a test that needs a raw command. */
+interface ProtocolSession {
+  send(
+    method: string,
+    params?: Readonly<Record<string, unknown>>,
+  ): Promise<Readonly<Record<string, unknown>>>;
+  on(
+    event: string,
+    listener: (params: Readonly<Record<string, unknown>>) => void,
+  ): void;
+  off(
+    event: string,
+    listener: (params: Readonly<Record<string, unknown>>) => void,
+  ): void;
+}
+
+/** Playwright's CDPSession: `send` returns what the caller says it does. */
+export interface CDPSession {
+  send<R = Readonly<Record<string, unknown>>>(
+    method: string,
+    params?: Readonly<Record<string, unknown>>,
+  ): Promise<R>;
+  on(
+    event: string,
+    listener: (params: Readonly<Record<string, unknown>>) => void,
+  ): void;
+  off(
+    event: string,
+    listener: (params: Readonly<Record<string, unknown>>) => void,
+  ): void;
+  detach(): Promise<void>;
+}
+
+export interface PageDriver {
+  /** The raw protocol session: CDP on Chromium, none on WebKit. */
+  readonly protocol: ProtocolSession | null;
+  /**
+   * Runs `functionSource` in the main frame with `args` as structured
+   * arguments, awaits a returned promise, and returns its JSON value.
+   */
+  call(functionSource: string, args: readonly unknown[]): Promise<unknown>;
+  navigate(url: string, waitUntil: WaitUntil): Promise<void>;
+  reload(): Promise<void>;
+  /** The main frame's URL, same-document changes included. */
+  url(): string;
+  /** A script that runs before the page's own in every new document. */
+  addInitScript(source: string): Promise<string>;
+  removeInitScript(id: string): Promise<void>;
+  setViewport(
+    viewport: Viewport,
+    deviceScaleFactor: number,
+    mobile: boolean,
+  ): Promise<void>;
+  emulateMedia(state: MediaState): Promise<void>;
+  setTouch(enabled: boolean): Promise<void>;
+  setOffline(offline: boolean): Promise<void>;
+  setLocale(locale: string): Promise<void>;
+  setTimezone(timezoneId: string): Promise<void>;
+  /** Stops the page's own scripts; statius's calls still run. */
+  setScriptsEnabled(enabled: boolean): Promise<void>;
+  mouse(input: MouseInput): Promise<void>;
+  key(input: KeyInput): Promise<void>;
+  insertText(text: string): Promise<void>;
+  tap(x: number, y: number): Promise<void>;
+  /** A PNG of the viewport, or of `clip` in viewport coordinates. */
+  screenshot(clip: Box | null, fullPage: boolean): Promise<Uint8Array>;
+  /**
+   * Routes every request through `decide`, or stops routing with null.
+   */
+  route(
+    decide: ((request: RouteRequest) => Promise<RouteDecision>) | null,
+  ): Promise<void>;
+  /** Answers the dialog that is open. */
+  answerDialog(accept: boolean, promptText?: string): Promise<void>;
+  on<K extends keyof PageEvents>(event: K, listener: PageListener<K>): void;
+  off<K extends keyof PageEvents>(event: K, listener: PageListener<K>): void;
+  /** Closes the page; with `runBeforeUnload`, the page may refuse. */
+  close(runBeforeUnload: boolean): Promise<void>;
+}
+
+export interface ContextDriver {
+  newPage(): Promise<PageDriver>;
+  grantPermissions(
+    permissions: readonly string[],
+    origin: string,
+  ): Promise<void>;
+  clearPermissions(): Promise<void>;
+  /** Closes the context's pages and drops its storage. */
+  dispose(): Promise<void>;
+}
+
+export interface BrowserDriver {
+  readonly name: "chromium" | "webkit";
+  /** A context; WebKit reads `locale` only when a context starts. */
+  newContext(options: { readonly locale?: string }): Promise<ContextDriver>;
+  /** Disconnects; the browser may outlive it for the worker's next file. */
+  disconnect(): Promise<void>;
+}

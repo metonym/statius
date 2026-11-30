@@ -1,0 +1,294 @@
+// Playwright's `BrowserContext` and `Browser` over a driver: a context's
+// pages share storage and no other context's. A session holds what one
+// test file shares: its browsers, one per set of launch flags, and the
+// page engine's bundled source.
+
+import { join } from "node:path";
+
+import type { BrowserName } from "./browsers.ts";
+import { connectChromium } from "./chromium.ts";
+import type { BrowserDriver, CDPSession, ContextDriver } from "./driver.ts";
+import type * as PageEngineModule from "./page-engine.ts";
+import {
+  DEFAULT_VIEWPORT,
+  type MediaOptions,
+  Page,
+  type PageContext,
+} from "./page.ts";
+import { fromPage } from "./serialize.ts";
+import { connectWebKit } from "./webkit.ts";
+
+export type { CDPSession } from "./driver.ts";
+
+export interface ContextOptions extends MediaOptions {
+  readonly baseURL?: string;
+  readonly viewport?: {
+    readonly width: number;
+    readonly height: number;
+  } | null;
+  readonly hasTouch?: boolean;
+  readonly isMobile?: boolean;
+  readonly deviceScaleFactor?: number;
+  readonly locale?: string;
+  readonly timezoneId?: string;
+  readonly launchOptions?: { readonly ignoreDefaultArgs?: readonly string[] };
+  /** False stops the page's own scripts, for server-rendered markup. */
+  readonly javaScriptEnabled?: boolean;
+}
+
+export interface Session {
+  readonly browserName: BrowserName;
+  readonly baseUrl: string;
+  readonly engineSource: Promise<string>;
+  /** The browser for `ignoreDefaultArgs`, connected once per session. */
+  driver(ignoreDefaultArgs: readonly string[]): Promise<BrowserDriver>;
+  /** Disconnects every browser the session used. */
+  end(): Promise<void>;
+}
+
+// Named through the module's type, so the generated entry's call is
+// type-checked and counts as a use of the export.
+const ENGINE_INSTALL: keyof typeof PageEngineModule = "installPageEngine";
+
+function bundleEngine(): Promise<string> {
+  const engine = join(import.meta.dir, "page-engine.ts");
+  return Bun.build({
+    entrypoints: ["/statius-engine-entry.ts"],
+    files: {
+      "/statius-engine-entry.ts": `import { ${ENGINE_INSTALL} } from ${JSON.stringify(engine)}; ${ENGINE_INSTALL}();`,
+    },
+    target: "browser",
+    format: "iife",
+    minify: true,
+  }).then(async (build) => {
+    const [output] = build.outputs;
+    if (!build.success || !output)
+      throw new AggregateError(build.logs, "the page engine failed to bundle");
+    return output.text();
+  });
+}
+
+/**
+ * A test file's session: its browsers, one per set of launch flags, and
+ * the page engine.
+ */
+export function createSession(
+  browserName: BrowserName,
+  baseUrl: string,
+): Session {
+  const drivers = new Map<string, Promise<BrowserDriver>>();
+  let engineSource: Promise<string> | null = null;
+  return {
+    browserName,
+    baseUrl,
+    get engineSource() {
+      engineSource ??= bundleEngine();
+      return engineSource;
+    },
+    driver(ignoreDefaultArgs) {
+      const key = [...ignoreDefaultArgs].sort().join(" ");
+      let driver = drivers.get(key);
+      if (!driver) {
+        driver =
+          browserName === "chromium"
+            ? connectChromium(ignoreDefaultArgs)
+            : connectWebKit();
+        drivers.set(key, driver);
+      }
+      return driver;
+    },
+    async end() {
+      const open = [...drivers.values()];
+      drivers.clear();
+      await Promise.all(
+        open.map((driver) => driver.then((d) => d.disconnect())),
+      );
+    },
+  };
+}
+
+/**
+ * Playwright's `BrowserContext`: pages that share storage with each other
+ * and no other context.
+ */
+// eslint-disable-next-line no-restricted-syntax -- Playwright's BrowserContext is a class users hold, and its pages share it by identity
+export class BrowserContext implements PageContext {
+  private readonly session: Session;
+  private readonly options: ContextOptions;
+  private readonly openPages: Page[] = [];
+  private readonly closeListeners: (() => void)[] = [];
+  private readonly initScripts: {
+    readonly script: string | ((arg: unknown) => unknown);
+    readonly arg: unknown;
+  }[] = [];
+  private driver: Promise<ContextDriver> | null = null;
+
+  constructor(session: Session, options: ContextOptions = {}) {
+    this.session = session;
+    this.options = options;
+  }
+
+  private contextDriver(): Promise<ContextDriver> {
+    this.driver ??= this.session
+      .driver(this.options.launchOptions?.ignoreDefaultArgs ?? [])
+      .then((browser) =>
+        browser.newContext(
+          this.options.locale === undefined
+            ? {}
+            : { locale: this.options.locale },
+        ),
+      );
+    return this.driver;
+  }
+
+  async newPage(): Promise<Page> {
+    const driver = await (await this.contextDriver()).newPage();
+    const page = new Page(
+      driver,
+      {
+        baseUrl: this.options.baseURL ?? this.session.baseUrl,
+        engineSource: this.session.engineSource,
+      },
+      () => this,
+    );
+    this.openPages.push(page);
+    page.on("close", () => {
+      const index = this.openPages.indexOf(page);
+      if (index >= 0) this.openPages.splice(index, 1);
+    });
+    await page.setUp({
+      viewport:
+        this.options.viewport === undefined
+          ? DEFAULT_VIEWPORT
+          : this.options.viewport,
+      deviceScaleFactor: this.options.deviceScaleFactor ?? 1,
+      mobile: this.options.isMobile ?? false,
+      hasTouch: this.options.hasTouch ?? false,
+      ...(this.options.locale === undefined
+        ? {}
+        : { locale: this.options.locale }),
+      ...(this.options.timezoneId === undefined
+        ? {}
+        : { timezoneId: this.options.timezoneId }),
+      media: this.options,
+      scriptsEnabled: this.options.javaScriptEnabled ?? true,
+    });
+    for (const { script, arg } of this.initScripts)
+      await page.addInitScript(script, arg);
+    return page;
+  }
+
+  pages(): Page[] {
+    return [...this.openPages];
+  }
+
+  async grantPermissions(
+    permissions: readonly string[],
+    options: { readonly origin?: string } = {},
+  ): Promise<void> {
+    const origin =
+      options.origin ??
+      new URL(this.options.baseURL ?? this.session.baseUrl).origin;
+    await (await this.contextDriver()).grantPermissions(permissions, origin);
+  }
+
+  async clearPermissions(): Promise<void> {
+    if (this.driver) await (await this.driver).clearPermissions();
+  }
+
+  async addInitScript(
+    script: string | ((arg: unknown) => unknown),
+    arg?: unknown,
+  ): Promise<void> {
+    // compat: as in Playwright, it covers the pages opened later too.
+    this.initScripts.push({ script, arg });
+    for (const page of this.openPages) await page.addInitScript(script, arg);
+  }
+
+  async setOffline(offline: boolean): Promise<void> {
+    for (const page of this.openPages) await page.setOffline(offline);
+  }
+
+  /** The page's DevTools session: Chromium only, as in Playwright. */
+  newCDPSession(page: Page): Promise<CDPSession> {
+    const protocol = page.driver.protocol;
+    if (!protocol)
+      return Promise.reject(
+        new Error(
+          `newCDPSession needs Chromium, not ${this.session.browserName}`,
+        ),
+      );
+    return Promise.resolve({
+      send: async <R = Readonly<Record<string, unknown>>>(
+        method: string,
+        params?: Readonly<Record<string, unknown>>,
+      ): Promise<R> => fromPage<R>(await protocol.send(method, params)),
+      on: (event, listener) => {
+        protocol.on(event, listener);
+      },
+      off: (event, listener) => {
+        protocol.off(event, listener);
+      },
+      detach: () => Promise.resolve(),
+    });
+  }
+
+  /** Calls `listener` once, when the context closes. */
+  onClose(listener: () => void): void {
+    this.closeListeners.push(listener);
+  }
+
+  async close(): Promise<void> {
+    for (const listener of this.closeListeners.splice(0)) listener();
+    await Promise.all(this.openPages.splice(0).map((page) => page.close()));
+    if (!this.driver) return;
+    const driver = this.driver;
+    this.driver = null;
+    await (await driver).dispose();
+  }
+}
+
+export interface Browser {
+  newContext(options?: ContextOptions): Promise<BrowserContext>;
+  newPage(options?: ContextOptions): Promise<Page>;
+  contexts(): BrowserContext[];
+  version(): string;
+  browserType(): { name(): BrowserName };
+  isConnected(): boolean;
+  /** Closes its contexts; a launched browser disconnects too. */
+  close(): Promise<void>;
+}
+
+// A browser from `launch` owns its session, so its `close` ends it; the
+// test fixture's browser leaves the session to end with the file.
+export function createBrowser(session: Session, ownsSession = false): Browser {
+  const open = new Set<BrowserContext>();
+  const track = (context: BrowserContext): BrowserContext => {
+    open.add(context);
+    context.onClose(() => open.delete(context));
+    return context;
+  };
+  const state = { connected: true };
+  return {
+    newContext: (options = {}) =>
+      Promise.resolve(track(new BrowserContext(session, options))),
+    async newPage(options = {}) {
+      // compat: as in Playwright, the page owns its context and closes
+      // it too.
+      const context = track(new BrowserContext(session, options));
+      const page = await context.newPage();
+      page.on("close", () => void context.close());
+      return page;
+    },
+    contexts: () => [...open],
+    version: () => session.browserName,
+    browserType: () => ({ name: () => session.browserName }),
+    isConnected: () => state.connected,
+    async close() {
+      await Promise.all([...open].map((context) => context.close()));
+      if (!ownsSession) return;
+      state.connected = false;
+      await session.end();
+    },
+  };
+}

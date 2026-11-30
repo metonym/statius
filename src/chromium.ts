@@ -1,0 +1,692 @@
+// The Chromium driver: the DevTools protocol over a WebSocket to the
+// worker's headless shell, one flat session per page. Commands pipeline:
+// a click's move, press and release go out without waiting for replies,
+// and a route or dialog can answer while an evaluation is in flight.
+
+import {
+  chromiumArgs,
+  forgetChromium,
+  launchChromium,
+  type RunningChromium,
+} from "./chromium-launch.ts";
+import type {
+  Box,
+  BrowserDriver,
+  ContextDriver,
+  DialogEvent,
+  FilePayload,
+  KeyInput,
+  MediaState,
+  MouseInput,
+  PageDriver,
+  PageEvents,
+  PageListener,
+  RouteDecision,
+  RouteRequest,
+  Viewport,
+  WaitUntil,
+} from "./driver.ts";
+import { nowMs, processEnv } from "./env.ts";
+import {
+  isRecord,
+  type JsonRecord,
+  list,
+  number,
+  record,
+  requireText,
+  text,
+} from "./json.ts";
+import { createRpcChannel, type RpcChannel } from "./rpc.ts";
+
+type Send = (method: string, params?: JsonRecord) => Promise<JsonRecord>;
+type SessionHandler = (method: string, params: JsonRecord) => void;
+
+interface Connection {
+  readonly browser: Send;
+  session(id: string, handler: SessionHandler): Send;
+  dropSession(id: string): void;
+  close(): Promise<void>;
+}
+
+const LEADING_ERROR_NAME = /^\w*Error: /;
+const STALE_OBJECT = /context|object/i;
+const DRAIN_TIMEOUT_MS = 2_000;
+
+async function connect(running: RunningChromium): Promise<Connection> {
+  const socket = new WebSocket(running.url);
+  await new Promise<void>((resolve, reject) => {
+    socket.addEventListener("open", () => resolve(), { once: true });
+    socket.addEventListener(
+      "error",
+      () => reject(new Error(`no Chrome at ${running.url}`)),
+      { once: true },
+    );
+  });
+  const handlers = new Map<string, SessionHandler>();
+  const rpc: RpcChannel = createRpcChannel(
+    (message) => socket.send(message),
+    (message) => {
+      const method = text(message, "method") ?? "";
+      const params = record(message, "params");
+      const sessionId =
+        method === "Target.detachedFromTarget"
+          ? text(params, "sessionId")
+          : text(message, "sessionId");
+      if (sessionId === undefined) return;
+      handlers.get(sessionId)?.(
+        method === "Target.detachedFromTarget" ? "detached" : method,
+        params,
+      );
+    },
+    Boolean(processEnv().STATIUS_DEBUG),
+  );
+  socket.addEventListener("message", (event) => {
+    if (typeof event.data === "string") rpc.receive(event.data);
+  });
+  socket.addEventListener("close", () =>
+    rpc.fail("Chrome closed the connection"),
+  );
+  return {
+    browser: (method, params = {}) => rpc.send({ method, params }),
+    session(id, handler) {
+      handlers.set(id, handler);
+      return (method, params = {}) =>
+        rpc.send({ method, params, sessionId: id });
+    },
+    dropSession: (id) => handlers.delete(id),
+    async close() {
+      const deadline = nowMs() + DRAIN_TIMEOUT_MS;
+      while (rpc.inFlight() > 0 && nowMs() < deadline) await Bun.sleep(5);
+      socket.close();
+    },
+  };
+}
+
+export async function connectChromium(
+  ignoreDefaultArgs: readonly string[],
+): Promise<BrowserDriver> {
+  const args = chromiumArgs(ignoreDefaultArgs);
+  let running = await launchChromium(args);
+  let connection: Connection;
+  try {
+    connection = await connect(running);
+  } catch {
+    // A Chrome that died since an earlier file started it: start another.
+    forgetChromium(running);
+    running = await launchChromium(args);
+    connection = await connect(running);
+  }
+  // The browser outlives this file, so the contexts it made must not.
+  const contexts = new Set<string>();
+  return {
+    name: "chromium",
+    // Chromium sets the locale per page, in `setLocale`.
+    async newContext() {
+      const reply = await connection.browser("Target.createBrowserContext", {
+        disposeOnDetach: true,
+      });
+      const id = requireText(reply, "browserContextId", "createBrowserContext");
+      contexts.add(id);
+      return createContext(connection, id, () => contexts.delete(id));
+    },
+    async disconnect() {
+      await Promise.all(
+        [...contexts].map((browserContextId) =>
+          connection
+            .browser("Target.disposeBrowserContext", { browserContextId })
+            .catch(() => undefined),
+        ),
+      );
+      contexts.clear();
+      await connection.close();
+    },
+  };
+}
+
+// compat: Playwright's permission names, as Chrome's Browser domain
+// names them.
+const PERMISSION_BY_NAME: ReadonlyMap<string, string> = new Map([
+  ["clipboard-read", "clipboardReadWrite"],
+  ["clipboard-write", "clipboardSanitizedWrite"],
+  ["geolocation", "geolocation"],
+  ["notifications", "notifications"],
+]);
+
+function createContext(
+  connection: Connection,
+  browserContextId: string,
+  onDispose: () => void,
+): ContextDriver {
+  const pages = new Set<PageDriver>();
+  return {
+    async newPage() {
+      const page = await createPage(connection, browserContextId);
+      pages.add(page);
+      page.on("detached", () => pages.delete(page));
+      return page;
+    },
+    async grantPermissions(permissions, origin) {
+      await connection.browser("Browser.grantPermissions", {
+        permissions: permissions.map((p) => PERMISSION_BY_NAME.get(p) ?? p),
+        origin,
+        browserContextId,
+      });
+    },
+    async clearPermissions() {
+      await connection
+        .browser("Browser.resetPermissions", { browserContextId })
+        .catch(() => undefined);
+    },
+    async dispose() {
+      onDispose();
+      await connection
+        .browser("Target.disposeBrowserContext", { browserContextId })
+        .catch(() => undefined);
+    },
+  };
+}
+
+type Listeners = {
+  [K in keyof PageEvents]: Set<PageListener<K>>;
+};
+
+function emptyListeners(): Listeners {
+  return {
+    console: new Set(),
+    pageerror: new Set(),
+    dialog: new Set(),
+    filechooser: new Set(),
+    url: new Set(),
+    detached: new Set(),
+  };
+}
+
+const MOUSE_TYPE = {
+  move: "mouseMoved",
+  down: "mousePressed",
+  up: "mouseReleased",
+} as const;
+
+const DIALOG_TYPES: ReadonlySet<string> = new Set([
+  "alert",
+  "confirm",
+  "prompt",
+  "beforeunload",
+]);
+
+function isDialogType(value: string): value is DialogEvent["type"] {
+  return DIALOG_TYPES.has(value);
+}
+
+async function createPage(
+  connection: Connection,
+  browserContextId: string,
+): Promise<PageDriver> {
+  const target = await connection.browser("Target.createTarget", {
+    url: "about:blank",
+    browserContextId,
+  });
+  const targetId = requireText(target, "targetId", "createTarget");
+  const attached = await connection.browser("Target.attachToTarget", {
+    targetId,
+    flatten: true,
+  });
+  const sessionId = requireText(attached, "sessionId", "attachToTarget");
+
+  const listeners = emptyListeners();
+  const protocolListeners = new Map<
+    string,
+    Set<(params: JsonRecord) => void>
+  >();
+  const waiters = new Map<string, Set<() => void>>();
+  let currentUrl = "about:blank";
+  let mainFrameId = "";
+  let globalObject: Promise<string> | null = null;
+  let decide: ((request: RouteRequest) => Promise<RouteDecision>) | null = null;
+
+  function emit<K extends keyof PageEvents>(
+    event: K,
+    payload: PageEvents[K],
+  ): void {
+    for (const listener of listeners[event]) listener(payload);
+  }
+
+  function next(method: string): Promise<void> {
+    return new Promise((resolve) => {
+      let set = waiters.get(method);
+      if (!set) waiters.set(method, (set = new Set()));
+      set.add(resolve);
+    });
+  }
+
+  const send = connection.session(sessionId, (method, params) => {
+    const pending = waiters.get(method);
+    if (pending) {
+      waiters.delete(method);
+      for (const resolve of pending) resolve();
+    }
+    for (const listener of protocolListeners.get(method) ?? [])
+      listener(params);
+    handleEvent(method, params);
+  });
+
+  function handleEvent(method: string, params: JsonRecord): void {
+    switch (method) {
+      case "Page.frameNavigated": {
+        const frame = record(params, "frame");
+        if (text(frame, "id") === mainFrameId) {
+          currentUrl =
+            (text(frame, "url") ?? "") + (text(frame, "urlFragment") ?? "");
+          globalObject = null;
+          emit("url", currentUrl);
+        }
+        return;
+      }
+      case "Page.navigatedWithinDocument":
+        if (text(params, "frameId") === mainFrameId) {
+          currentUrl = text(params, "url") ?? currentUrl;
+          emit("url", currentUrl);
+        }
+        return;
+      case "Runtime.executionContextsCleared":
+        globalObject = null;
+        return;
+      case "Page.javascriptDialogOpening": {
+        const type = text(params, "type") ?? "alert";
+        emit("dialog", {
+          type: isDialogType(type) ? type : "alert",
+          message: text(params, "message") ?? "",
+          defaultValue: text(params, "defaultPrompt") ?? "",
+        });
+        return;
+      }
+      case "Fetch.requestPaused":
+        void answerRequest(params);
+        return;
+      case "Page.fileChooserOpened": {
+        const backendNodeId = number(params, "backendNodeId");
+        emit("filechooser", {
+          multiple: text(params, "mode") === "selectMultiple",
+          setFiles: (files) => setNodeFiles(backendNodeId, files),
+        });
+        return;
+      }
+      case "Runtime.consoleAPICalled":
+        emit("console", {
+          type: text(params, "type") ?? "log",
+          text: list(params, "args")
+            .map((arg) => {
+              const value = isRecord(arg) ? arg.value : undefined;
+              return value === undefined
+                ? (text(arg, "description") ?? "")
+                : typeof value === "string"
+                  ? value
+                  : JSON.stringify(value);
+            })
+            .join(" "),
+        });
+        return;
+      case "Runtime.exceptionThrown": {
+        const details = record(params, "exceptionDetails");
+        emit(
+          "pageerror",
+          new Error(
+            text(record(details, "exception"), "description") ??
+              text(details, "text") ??
+              "an error the page threw",
+          ),
+        );
+        return;
+      }
+      case "detached":
+        connection.dropSession(sessionId);
+        emit("detached", undefined);
+        return;
+      default:
+        return;
+    }
+  }
+
+  async function answerRequest(params: JsonRecord): Promise<void> {
+    const requestId = text(params, "requestId") ?? "";
+    const request = record(params, "request");
+    const headers: Record<string, string> = {};
+    for (const [name, value] of Object.entries(record(request, "headers")))
+      if (typeof value === "string") headers[name] = value;
+    const routeRequest: RouteRequest = {
+      url: text(request, "url") ?? "",
+      method: text(request, "method") ?? "GET",
+      headers,
+      postData: text(request, "postData") ?? null,
+    };
+    // A request the page has moved on from can't be answered; Playwright
+    // ignores that too.
+    try {
+      const decision: RouteDecision = decide
+        ? await decide(routeRequest)
+        : { kind: "continue" };
+      switch (decision.kind) {
+        case "continue":
+          await send("Fetch.continueRequest", { requestId });
+          return;
+        case "abort":
+          await send("Fetch.failRequest", { requestId, errorReason: "Failed" });
+          return;
+        case "fulfill":
+          await send("Fetch.fulfillRequest", {
+            requestId,
+            responseCode: decision.status,
+            responseHeaders: Object.entries(decision.headers).map(
+              ([name, value]) => ({ name, value }),
+            ),
+            body: Buffer.from(decision.body).toString("base64"),
+          });
+          return;
+      }
+    } catch {
+      await send("Fetch.continueRequest", { requestId }).catch(() => undefined);
+    }
+  }
+
+  async function setNodeFiles(
+    backendNodeId: number | undefined,
+    files: readonly FilePayload[],
+  ): Promise<void> {
+    const node = await send("DOM.resolveNode", { backendNodeId });
+    const objectId = requireText(
+      record(node, "object"),
+      "objectId",
+      "resolveNode",
+    );
+    await send("Runtime.callFunctionOn", {
+      objectId,
+      functionDeclaration: SET_FILES,
+      arguments: [
+        {
+          value: files.map((file) => ({
+            name: file.name,
+            mimeType: file.mimeType,
+            data: Buffer.from(file.buffer).toString("base64"),
+          })),
+        },
+      ],
+      awaitPromise: true,
+    });
+  }
+
+  function global(): Promise<string> {
+    globalObject ??= send("Runtime.evaluate", {
+      expression: "globalThis",
+    }).then((reply) =>
+      requireText(record(reply, "result"), "objectId", "globalThis"),
+    );
+    return globalObject;
+  }
+
+  async function callOnce(
+    functionSource: string,
+    args: readonly unknown[],
+  ): Promise<JsonRecord> {
+    return send("Runtime.callFunctionOn", {
+      functionDeclaration: functionSource,
+      objectId: await global(),
+      arguments: args.map((value) => (value === undefined ? {} : { value })),
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true,
+    });
+  }
+
+  const [, , tree] = await Promise.all([
+    send("Runtime.enable"),
+    send("Page.enable"),
+    send("Page.getFrameTree"),
+    // A headless tab is never the focused window; Playwright emulates
+    // focus so :focus-visible and focus events behave as in a foreground tab.
+    send("Emulation.setFocusEmulationEnabled", { enabled: true }),
+    // A picker can't open headless; it becomes a `filechooser` event.
+    send("Page.setInterceptFileChooserDialog", { enabled: true }),
+  ]);
+  mainFrameId = text(record(record(tree, "frameTree"), "frame"), "id") ?? "";
+
+  async function call(
+    functionSource: string,
+    args: readonly unknown[],
+  ): Promise<unknown> {
+    let reply: JsonRecord;
+    try {
+      reply = await callOnce(functionSource, args);
+    } catch (error) {
+      // A navigation released the old document's globalThis.
+      if (!STALE_OBJECT.test(String(error))) throw error;
+      globalObject = null;
+      reply = await callOnce(functionSource, args);
+    }
+    const details = reply.exceptionDetails;
+    if (isRecord(details)) {
+      const message =
+        text(record(details, "exception"), "description") ??
+        text(details, "text") ??
+        "the page threw";
+      throw new Error(message.replace(LEADING_ERROR_NAME, ""));
+    }
+    return record(reply, "result").value;
+  }
+
+  return {
+    protocol: {
+      send: (method, params) => send(method, params ?? {}),
+      on(event, listener) {
+        let set = protocolListeners.get(event);
+        if (!set) protocolListeners.set(event, (set = new Set()));
+        set.add(listener);
+      },
+      off(event, listener) {
+        protocolListeners.get(event)?.delete(listener);
+      },
+    },
+    call,
+    async navigate(url, waitUntil: WaitUntil) {
+      const loaded = next(
+        waitUntil === "domcontentloaded"
+          ? "Page.domContentEventFired"
+          : "Page.loadEventFired",
+      );
+      const reply = await send("Page.navigate", { url });
+      const errorText = text(reply, "errorText");
+      if (errorText) throw new Error(`navigate to ${url}: ${errorText}`);
+      currentUrl = url;
+      // A same-document navigation (a hash change) loads nothing.
+      if (waitUntil === "commit" || text(reply, "loaderId") === undefined)
+        return;
+      await loaded;
+    },
+    async reload() {
+      const loaded = next("Page.loadEventFired");
+      await send("Page.reload");
+      await loaded;
+    },
+    url: () => currentUrl,
+    async addInitScript(source) {
+      const reply = await send("Page.addScriptToEvaluateOnNewDocument", {
+        source,
+      });
+      return requireText(
+        reply,
+        "identifier",
+        "addScriptToEvaluateOnNewDocument",
+      );
+    },
+    async removeInitScript(identifier) {
+      await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    },
+    async setViewport(viewport: Viewport, deviceScaleFactor, mobile) {
+      await send("Emulation.setDeviceMetricsOverride", {
+        width: viewport.width,
+        height: viewport.height,
+        deviceScaleFactor,
+        mobile,
+      });
+    },
+    async emulateMedia(state: MediaState) {
+      await send("Emulation.setEmulatedMedia", {
+        media: state.media ?? "",
+        features: [
+          { name: "prefers-color-scheme", value: state.colorScheme ?? "" },
+          { name: "prefers-reduced-motion", value: state.reducedMotion ?? "" },
+          { name: "forced-colors", value: state.forcedColors ?? "" },
+          { name: "prefers-contrast", value: state.contrast ?? "" },
+        ],
+      });
+    },
+    async setTouch(enabled) {
+      await send("Emulation.setTouchEmulationEnabled", {
+        enabled,
+        maxTouchPoints: 1,
+      });
+    },
+    async setOffline(offline) {
+      await send("Network.enable");
+      await send("Network.emulateNetworkConditions", {
+        offline,
+        latency: 0,
+        downloadThroughput: -1,
+        uploadThroughput: -1,
+      });
+    },
+    async setLocale(locale) {
+      await send("Emulation.setLocaleOverride", { locale });
+    },
+    async setTimezone(timezoneId) {
+      await send("Emulation.setTimezoneOverride", { timezoneId });
+    },
+    async setScriptsEnabled(enabled) {
+      await send("Emulation.setScriptExecutionDisabled", { value: !enabled });
+    },
+    async mouse(input: MouseInput) {
+      if (input.type === "wheel") {
+        await send("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: input.x,
+          y: input.y,
+          deltaX: input.deltaX,
+          deltaY: input.deltaY,
+          modifiers: input.modifiers,
+        });
+        return;
+      }
+      await send("Input.dispatchMouseEvent", {
+        type: MOUSE_TYPE[input.type],
+        x: input.x,
+        y: input.y,
+        button: input.button,
+        buttons: input.buttons,
+        clickCount: input.clickCount,
+        modifiers: input.modifiers,
+      });
+    },
+    async key(input: KeyInput) {
+      const down = input.type === "down";
+      await send("Input.dispatchKeyEvent", {
+        type: down ? (input.text ? "keyDown" : "rawKeyDown") : "keyUp",
+        modifiers: input.modifiers,
+        windowsVirtualKeyCode: input.keyCode,
+        code: input.code,
+        key: input.key,
+        location: input.location,
+        ...(down && input.text
+          ? { text: input.text, unmodifiedText: input.text }
+          : {}),
+        ...(down
+          ? {
+              autoRepeat: input.autoRepeat,
+              isKeypad: false,
+              ...(input.commands.length ? { commands: input.commands } : {}),
+            }
+          : {}),
+      });
+    },
+    async insertText(value) {
+      await send("Input.insertText", { text: value });
+    },
+    async tap(x, y) {
+      await Promise.all([
+        send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [{ x, y }],
+        }),
+        send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }),
+      ]);
+    },
+    async screenshot(clip: Box | null, fullPage) {
+      let pageClip: JsonRecord | undefined;
+      if (clip) {
+        // CDP's clip is in page coordinates, so the viewport clip gains the
+        // scroll offset.
+        const scroll = await call(
+          "function () { return { x: visualViewport.pageLeft, y: visualViewport.pageTop }; }",
+          [],
+        );
+        pageClip = {
+          x: clip.x + (number(scroll, "x") ?? 0),
+          y: clip.y + (number(scroll, "y") ?? 0),
+          width: clip.width,
+          height: clip.height,
+          scale: 1,
+        };
+      }
+      const reply = await send("Page.captureScreenshot", {
+        format: "png",
+        ...(pageClip ? { clip: pageClip } : {}),
+        captureBeyondViewport: fullPage,
+      });
+      return Buffer.from(
+        requireText(reply, "data", "captureScreenshot"),
+        "base64",
+      );
+    },
+    async route(handler) {
+      const enabled = decide !== null;
+      decide = handler;
+      if (handler && !enabled)
+        await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+      else if (!handler && enabled) await send("Fetch.disable");
+    },
+    async answerDialog(accept, promptText) {
+      await send("Page.handleJavaScriptDialog", {
+        accept,
+        ...(promptText === undefined ? {} : { promptText }),
+      });
+    },
+    on(event, listener) {
+      listeners[event].add(listener);
+    },
+    off(event, listener) {
+      listeners[event].delete(listener);
+    },
+    async close(runBeforeUnload) {
+      if (runBeforeUnload) {
+        // The page's beforeunload may keep it open; it counts as closed
+        // once its target detaches.
+        await send("Page.close");
+        return;
+      }
+      await connection
+        .browser("Target.closeTarget", { targetId })
+        .catch(() => undefined);
+    },
+  };
+}
+
+// compat: builds the files in the page and assigns them through a
+// DataTransfer, as Playwright does, then fires input and change.
+const SET_FILES = `async function (items) {
+  const transfer = new DataTransfer();
+  for (const item of items) {
+    const bytes = Uint8Array.from(atob(item.data), (c) => c.charCodeAt(0));
+    transfer.items.add(new File([bytes], item.name, { type: item.mimeType }));
+  }
+  this.files = transfer.files;
+  this.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  this.dispatchEvent(new Event("change", { bubbles: true }));
+}`;

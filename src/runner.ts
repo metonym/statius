@@ -1,0 +1,710 @@
+// Playwright's `test` on bun:test: fixtures, `describe`, hooks, `use`,
+// `extend`, `skip`/`fixme`/`fail` and `step`. Each Playwright test is one
+// bun test; its hooks run inside it, after the fixtures exist.
+//
+// bun test runs a file's tests one after another, and `--parallel` gives
+// each file fresh modules, so `createTest` runs once per file and its
+// state is the file's.
+
+import {
+  afterAll as bunAfterAll,
+  beforeAll as bunBeforeAll,
+  describe as bunDescribe,
+  test as bunTest,
+} from "bun:test";
+import { join } from "node:path";
+
+import type { BrowserName } from "./browsers.ts";
+import {
+  type Browser,
+  BrowserContext,
+  type ContextOptions,
+  createBrowser,
+  createSession,
+  type Session,
+} from "./context.ts";
+import type { Viewport } from "./driver.ts";
+import { processEnv } from "./env.ts";
+import { DEFAULT_VIEWPORT, type Page } from "./page.ts";
+import { errorText } from "./poll.ts";
+import { takeSoftErrors } from "./soft-errors.ts";
+
+/** What `test.use` sets: context options, and option fixtures by name. */
+export type UseOptions = ContextOptions & {
+  readonly permissions?: readonly string[];
+  readonly [option: string]: unknown;
+};
+
+export interface WorkerFixtures {
+  readonly browser: Browser;
+  /** Playwright's type; statius runs Chromium or WebKit. */
+  readonly browserName: BrowserName | "firefox";
+}
+
+export interface Fixtures extends WorkerFixtures {
+  readonly page: Page;
+  readonly context: BrowserContext;
+  readonly baseURL: string;
+  readonly viewport: Viewport | null;
+  readonly isMobile: boolean;
+  readonly hasTouch: boolean;
+}
+
+export interface TestDetails {
+  readonly tag?: string | readonly string[];
+  readonly annotation?:
+    | { readonly type: string; readonly description?: string }
+    | readonly { readonly type: string; readonly description?: string }[];
+}
+
+export type Condition<F> = boolean | ((fixtures: F) => boolean);
+
+export interface TestInfo {
+  readonly title: string;
+  readonly titlePath: readonly string[];
+  readonly file: string;
+  /** Always 0: bun test's `--retry` doesn't say which attempt runs. */
+  readonly retry: number;
+  readonly project: {
+    readonly name: string;
+    readonly use: { readonly viewport: Viewport; readonly baseURL: string };
+  };
+  readonly annotations: { type: string; description?: string }[];
+  readonly timeout: number;
+  readonly outputDir: string;
+  readonly config: { readonly workers: number };
+  outputPath(...parts: string[]): string;
+  skip(condition?: boolean, reason?: string): void;
+  fixme(condition?: boolean, reason?: string): void;
+  fail(condition?: boolean, reason?: string): void;
+  /** Accepted, not applied: bun fixes a test's timeout when it registers. */
+  setTimeout(timeoutMs: number): void;
+  slow(): void;
+  attach(
+    name: string,
+    options?: Readonly<Record<string, unknown>>,
+  ): Promise<void>;
+}
+
+export type TestBody<F> = (fixtures: F, info: TestInfo) => unknown;
+export type WorkerBody = (fixtures: WorkerFixtures, info: TestInfo) => unknown;
+
+/** A fixture that sets up, hands its value to `use`, then tears down. */
+export type FixtureFunction<T, F> = (
+  fixtures: F,
+  use: (value: T) => Promise<void>,
+  info: TestInfo,
+) => Promise<void>;
+
+export interface FixtureOptions {
+  /** A value `test.use` can set; the default is the tuple's first item. */
+  readonly option?: boolean;
+  /** `worker` fixtures live for the file, the nearest bun test has. */
+  readonly scope?: "test" | "worker";
+  readonly auto?: boolean;
+  readonly timeout?: number;
+}
+
+export type FixtureDefinitions<T, F> = {
+  readonly [K in keyof T]:
+    | FixtureFunction<T[K], F & T>
+    | readonly [T[K] | FixtureFunction<T[K], F & T>, FixtureOptions]
+    | (T[K] extends (...args: never[]) => unknown ? never : T[K]);
+};
+
+interface TestRegistrar<F> {
+  (title: string, body: TestBody<F>): void;
+  (title: string, details: TestDetails, body: TestBody<F>): void;
+}
+
+interface SkipFunction<F> extends TestRegistrar<F> {
+  /** Skips the running test, or every test in the scope it's called in. */
+  (condition?: boolean, reason?: string): void;
+  (condition: (fixtures: F) => boolean, reason?: string): void;
+}
+
+type DescribeBody = () => void;
+
+interface DescribeRegistrar {
+  (title: string, body: DescribeBody): void;
+  (title: string, details: TestDetails, body: DescribeBody): void;
+  (body: DescribeBody): void;
+}
+
+export interface Describe extends DescribeRegistrar {
+  readonly only: DescribeRegistrar;
+  readonly skip: DescribeRegistrar;
+  readonly fixme: DescribeRegistrar;
+  readonly serial: DescribeRegistrar & {
+    readonly only: DescribeRegistrar;
+    readonly skip: DescribeRegistrar;
+  };
+  readonly parallel: DescribeRegistrar & {
+    readonly only: DescribeRegistrar;
+    readonly skip: DescribeRegistrar;
+  };
+  configure(options: {
+    readonly mode?: "default" | "parallel" | "serial";
+    readonly retries?: number;
+    readonly timeout?: number;
+  }): void;
+}
+
+export interface TestType<F extends Fixtures> extends TestRegistrar<F> {
+  readonly only: TestRegistrar<F>;
+  readonly skip: SkipFunction<F>;
+  readonly fixme: SkipFunction<F>;
+  /** Registered as a skip: bun test has no expected failure. */
+  readonly fail: SkipFunction<F>;
+  readonly describe: Describe;
+  use(options: UseOptions): void;
+  beforeEach(body: TestBody<F>): void;
+  beforeEach(title: string, body: TestBody<F>): void;
+  afterEach(body: TestBody<F>): void;
+  afterEach(title: string, body: TestBody<F>): void;
+  beforeAll(body: WorkerBody): void;
+  beforeAll(title: string, body: WorkerBody): void;
+  afterAll(body: WorkerBody): void;
+  afterAll(title: string, body: WorkerBody): void;
+  step<T>(title: string, body: () => T | Promise<T>): Promise<T>;
+  info(): TestInfo;
+  /** Triples the timeout of tests registered after it in its scope. */
+  slow(): void;
+  setTimeout(timeoutMs: number): void;
+  extend<T extends object>(fixtures: FixtureDefinitions<T, F>): TestType<F & T>;
+}
+
+/** How a file gets its page: fresh per test, or one kept for the file. */
+export interface Mode {
+  setup(
+    use: UseOptions,
+    session: Session,
+  ): Promise<{ readonly page: Page; readonly context: BrowserContext }>;
+  teardown(page: Page): Promise<void>;
+  /** Closes what the mode kept for the file, before its browser goes. */
+  dispose(): Promise<void>;
+}
+
+interface Skip {
+  readonly condition: Condition<Fixtures>;
+  readonly reason: string | undefined;
+}
+
+interface Scope {
+  readonly parent: Scope | null;
+  readonly titles: readonly string[];
+  readonly beforeEach: TestBody<Fixtures>[];
+  readonly afterEach: TestBody<Fixtures>[];
+  use: UseOptions;
+  readonly skips: Skip[];
+  timeoutMs: number | null;
+}
+
+interface FixtureDefinition {
+  readonly name: string;
+  readonly value: unknown;
+  readonly options: FixtureOptions;
+}
+
+const TEST_TIMEOUT_MS = 30_000;
+
+// `test.skip()` in a running test must stop its body, and only a throw
+// can; the runner catches this one and reports a skip.
+class SkipSignal extends Error {}
+
+function envNumber(name: string, fallback: number): number {
+  const value = Number(processEnv()[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+/** The browser this run drives: `STATIUS_BROWSER`, else Chromium. */
+export function runBrowserName(): BrowserName {
+  return processEnv().STATIUS_BROWSER === "webkit" ? "webkit" : "chromium";
+}
+
+function scopeChain(scope: Scope): Scope[] {
+  const chain: Scope[] = [];
+  for (let s: Scope | null = scope; s; s = s.parent) chain.unshift(s);
+  return chain;
+}
+
+function holds<F>(condition: Condition<F>, fixtures: F): boolean {
+  return typeof condition === "function" ? condition(fixtures) : condition;
+}
+
+function asFixtures<F>(record: unknown): F {
+  // eslint-disable-next-line typescript/consistent-type-assertions -- `extend` typed every definition when it was declared
+  return record as F;
+}
+
+// compat: a Playwright fixture's teardown is the code after its `use`,
+// so the fixture runs up to `use` now and the rest waits for `teardown`.
+async function startFixture(
+  name: string,
+  fn: (
+    fixtures: unknown,
+    use: (value: unknown) => Promise<void>,
+    info: TestInfo,
+  ) => unknown,
+  fixtures: Readonly<Record<string, unknown>>,
+  info: TestInfo,
+): Promise<{ value: unknown; teardown: () => Promise<void> }> {
+  const ready = Promise.withResolvers<unknown>();
+  const done = Promise.withResolvers<void>();
+  const finished = (async () => {
+    await fn(
+      fixtures,
+      async (value) => {
+        ready.resolve(value);
+        await done.promise;
+      },
+      info,
+    );
+  })();
+  finished.then(
+    () => ready.reject(new Error(`fixture "${name}" never called use()`)),
+    (error: unknown) => ready.reject(error),
+  );
+  const value = await ready.promise;
+  return {
+    value,
+    teardown: async () => {
+      done.resolve();
+      await finished;
+    },
+  };
+}
+
+function isFixtureFunction(
+  value: unknown,
+): value is (
+  fixtures: unknown,
+  use: (value: unknown) => Promise<void>,
+  info: TestInfo,
+) => unknown {
+  return typeof value === "function";
+}
+
+function toDefinitions(fixtures: object): FixtureDefinition[] {
+  return Object.entries(fixtures).map(
+    ([name, definition]: [string, unknown]) => {
+      if (
+        Array.isArray(definition) &&
+        definition.length === 2 &&
+        typeof definition[1] === "object" &&
+        definition[1] !== null
+      ) {
+        const value: unknown = definition[0];
+        const options: unknown = definition[1];
+        return {
+          name,
+          value,
+          options:
+            typeof options === "object" && options !== null ? options : {},
+        };
+      }
+      return { name, value: definition, options: {} };
+    },
+  );
+}
+
+function tagsOf(details: TestDetails): string {
+  const { tag } = details;
+  if (tag === undefined) return "";
+  return typeof tag === "string" ? tag : tag.join(" ");
+}
+
+/** A `test` for this file, getting its pages from `mode`. */
+export function createTest(mode: Mode): TestType<Fixtures> {
+  const env = processEnv();
+  const browserName = runBrowserName();
+  const baseUrl = env.STATIUS_BASE_URL ?? "";
+  const session = createSession(browserName, baseUrl);
+  const browser = createBrowser(session);
+  const workerFixtures: WorkerFixtures = { browser, browserName };
+  const defaultTimeoutMs = envNumber("STATIUS_TEST_TIMEOUT", TEST_TIMEOUT_MS);
+  const workers = envNumber("STATIUS_WORKERS", 1);
+  const outputDir = env.STATIUS_OUTPUT_DIR ?? "test-results";
+  const file = Bun.main;
+
+  try {
+    bunAfterAll(async () => {
+      try {
+        await mode.dispose();
+      } finally {
+        await session.end();
+      }
+    });
+  } catch {
+    // A script that imports `chromium` from this module isn't under bun
+    // test, so it registers no tests and has nothing to clean up.
+  }
+
+  const root: Scope = {
+    parent: null,
+    titles: [],
+    beforeEach: [],
+    afterEach: [],
+    use: {},
+    skips: [],
+    timeoutMs: null,
+  };
+  const state: {
+    current: Scope;
+    running: { readonly fixtures: Fixtures } | null;
+    hookScope: Scope | null;
+  } = { current: root, running: null, hookScope: null };
+
+  function makeInfo(titlePath: readonly string[]): TestInfo {
+    return {
+      title: titlePath.at(-1) ?? "",
+      titlePath,
+      file,
+      retry: 0,
+      project: {
+        name: browserName,
+        use: { viewport: DEFAULT_VIEWPORT, baseURL: baseUrl },
+      },
+      annotations: [],
+      timeout: defaultTimeoutMs,
+      outputDir,
+      config: { workers },
+      outputPath: (...parts) => join(outputDir, ...parts),
+      skip: (condition = true, reason) => skipOrMark(condition, reason),
+      fixme: (condition = true, reason) => skipOrMark(condition, reason),
+      fail: (condition = true, reason) => skipOrMark(condition, reason),
+      setTimeout: () => {},
+      slow: () => {},
+      attach: () => Promise.resolve(),
+    };
+  }
+
+  // compat: as in Playwright, `test.skip(condition)` ends the running
+  // test when one runs, and marks the scope otherwise.
+  function skipOrMark(
+    condition: Condition<Fixtures>,
+    reason: string | undefined,
+  ): void {
+    if (state.running) {
+      if (holds(condition, state.running.fixtures))
+        throw new SkipSignal(reason);
+      return;
+    }
+    if (state.hookScope) {
+      // A beforeAll runs once, with worker fixtures only, so decide now.
+      if (
+        typeof condition === "function"
+          ? condition(asFixtures<Fixtures>(workerFixtures))
+          : condition
+      )
+        state.hookScope.skips.push({ condition: true, reason });
+      return;
+    }
+    state.current.skips.push({ condition, reason });
+  }
+
+  function timeoutOf(scope: Scope): number {
+    for (let s: Scope | null = scope; s; s = s.parent)
+      if (s.timeoutMs !== null) return s.timeoutMs;
+    return defaultTimeoutMs;
+  }
+
+  function register(
+    title: string,
+    detailsOrBody: TestDetails | TestBody<Fixtures>,
+    maybeBody: TestBody<Fixtures> | undefined,
+    kind: "test" | "only" | "skip",
+    definitions: readonly FixtureDefinition[],
+  ): void {
+    const body =
+      typeof detailsOrBody === "function" ? detailsOrBody : maybeBody;
+    const details = typeof detailsOrBody === "function" ? {} : detailsOrBody;
+    const tags = tagsOf(details);
+    const name = tags ? `${title} ${tags}` : title;
+    const scope = state.current;
+    if (kind === "skip" || !body) {
+      // eslint-disable-next-line bun:test/no-disabled-tests -- Playwright's test.skip(title, body) registers a skipped test
+      bunTest.skip(name, () => {});
+      return;
+    }
+    const run = async (): Promise<void> => {
+      const chain = scopeChain(scope);
+      const use = chain.reduce<UseOptions>(
+        (merged, s) => ({ ...merged, ...s.use }),
+        {},
+      );
+      const info = makeInfo([...chain.flatMap((s) => s.titles), title]);
+      const { page, context } = await mode.setup(use, session);
+      const record: Record<string, unknown> = {
+        ...workerFixtures,
+        page,
+        context,
+        baseURL: use.baseURL ?? baseUrl,
+        viewport: use.viewport === undefined ? DEFAULT_VIEWPORT : use.viewport,
+        isMobile: use.isMobile ?? false,
+        hasTouch: use.hasTouch ?? false,
+      };
+      const teardowns: (() => Promise<void>)[] = [];
+      let error: unknown;
+      try {
+        for (const definition of definitions) {
+          const { name: fixture, value, options } = definition;
+          if (options.option && fixture in use) record[fixture] = use[fixture];
+          else if (isFixtureFunction(value)) {
+            const started = await startFixture(
+              fixture,
+              value,
+              { ...record },
+              info,
+            );
+            record[fixture] = started.value;
+            teardowns.unshift(started.teardown);
+          } else record[fixture] = value;
+        }
+        const fixtures = asFixtures<Fixtures>(record);
+        state.running = { fixtures };
+        takeSoftErrors();
+        for (const s of chain)
+          for (const skip of s.skips)
+            if (holds(skip.condition, fixtures))
+              throw new SkipSignal(skip.reason);
+        for (const s of chain)
+          for (const hook of s.beforeEach) await hook(fixtures, info);
+        await body(fixtures, info);
+      } catch (thrown) {
+        // bun test can't mark a running test skipped, so it reports a
+        // pass; log it, or a skip that shouldn't happen hides as a pass.
+        if (thrown instanceof SkipSignal)
+          console.log(
+            `(skip) ${info.titlePath.join(" > ")}${thrown.message ? `: ${thrown.message}` : ""}`,
+          );
+        else error = thrown;
+      }
+      const fixtures = state.running?.fixtures;
+      try {
+        if (fixtures)
+          for (const s of chain.toReversed())
+            for (const hook of s.afterEach) await hook(fixtures, info);
+        for (const teardown of teardowns) await teardown();
+      } catch (thrown) {
+        error ??= thrown;
+      } finally {
+        state.running = null;
+        await mode.teardown(page);
+      }
+      if (error !== undefined)
+        throw error instanceof Error ? error : new Error(errorText(error));
+      const soft = takeSoftErrors();
+      if (soft.length > 0)
+        throw new AggregateError(
+          soft,
+          soft.map((e) => errorText(e)).join("\n\n"),
+        );
+    };
+    const timeoutMs = timeoutOf(scope);
+    // eslint-disable-next-line bun:test/no-focused-tests -- Playwright's test.only passes through
+    if (kind === "only") bunTest.only(name, run, timeoutMs);
+    else bunTest(name, run, timeoutMs);
+  }
+
+  // compat: as in Playwright, a `test.skip(condition)` in a beforeAll or
+  // afterAll skips the hook's whole scope.
+  function workerHook(scope: Scope, body: WorkerBody): () => Promise<void> {
+    return async () => {
+      const outer = state.hookScope;
+      state.hookScope = scope;
+      try {
+        await body(workerFixtures, makeInfo(scope.titles));
+      } catch (thrown) {
+        if (!(thrown instanceof SkipSignal)) throw thrown;
+        scope.skips.push({ condition: true, reason: thrown.message });
+      } finally {
+        state.hookScope = outer;
+      }
+    };
+  }
+
+  function describe(
+    titleOrBody: string | DescribeBody,
+    detailsOrBody: TestDetails | DescribeBody | undefined,
+    maybeBody: DescribeBody | undefined,
+    kind: "describe" | "only" | "skip",
+  ): void {
+    const body =
+      typeof titleOrBody === "function"
+        ? titleOrBody
+        : typeof detailsOrBody === "function"
+          ? detailsOrBody
+          : maybeBody;
+    if (!body) throw new Error("test.describe needs a body");
+    const title = typeof titleOrBody === "string" ? titleOrBody : "";
+    const parent = state.current;
+    const scope: Scope = {
+      parent,
+      titles: title ? [title] : [],
+      beforeEach: [],
+      afterEach: [],
+      use: {},
+      skips: kind === "skip" ? [{ condition: true, reason: undefined }] : [],
+      timeoutMs: null,
+    };
+    const run = (): void => {
+      state.current = scope;
+      try {
+        body();
+      } finally {
+        state.current = parent;
+      }
+    };
+    // eslint-disable-next-line bun:test/no-focused-tests -- Playwright's describe.only passes through
+    if (kind === "only") bunDescribe.only(title, run);
+    else bunDescribe(title, run);
+  }
+
+  const describeAs =
+    (kind: "describe" | "only" | "skip"): DescribeRegistrar =>
+    (
+      titleOrBody: string | DescribeBody,
+      detailsOrBody?: TestDetails | DescribeBody,
+      maybeBody?: DescribeBody,
+    ) =>
+      describe(titleOrBody, detailsOrBody, maybeBody, kind);
+  const variants = {
+    only: describeAs("only"),
+    skip: describeAs("skip"),
+  };
+  const describeApi: Describe = Object.assign(describeAs("describe"), {
+    ...variants,
+    fixme: describeAs("skip"),
+    serial: Object.assign(describeAs("describe"), variants),
+    parallel: Object.assign(describeAs("describe"), variants),
+    configure: (options: { readonly timeout?: number }) => {
+      if (options.timeout !== undefined)
+        state.current.timeoutMs = options.timeout;
+    },
+  });
+
+  function build<F extends Fixtures>(
+    definitions: readonly FixtureDefinition[],
+  ): TestType<F> {
+    const registrar =
+      (kind: "test" | "only" | "skip"): TestRegistrar<F> =>
+      (
+        title: string,
+        detailsOrBody: TestDetails | TestBody<F>,
+        maybeBody?: TestBody<F>,
+      ) =>
+        register(
+          title,
+          widenDetails(detailsOrBody),
+          maybeBody && widen(maybeBody),
+          kind,
+          definitions,
+        );
+    const skipper =
+      (): SkipFunction<F> =>
+      (
+        first?: string | boolean | ((fixtures: F) => boolean),
+        second?: TestDetails | TestBody<F> | string,
+        third?: TestBody<F>,
+      ) => {
+        if (
+          typeof first === "string" &&
+          (typeof second === "function" || typeof third === "function")
+        ) {
+          register(
+            first,
+            typeof second === "function"
+              ? widen(second)
+              : typeof second === "object"
+                ? second
+                : {},
+            third && widen(third),
+            "skip",
+            definitions,
+          );
+          return;
+        }
+        const reason = typeof second === "string" ? second : undefined;
+        if (typeof first === "function")
+          skipOrMark((fixtures) => first(asFixtures<F>(fixtures)), reason);
+        else skipOrMark(first === undefined ? true : first !== false, reason);
+      };
+    const hook =
+      (list: "beforeEach" | "afterEach") =>
+      (titleOrBody: string | TestBody<F>, maybeBody?: TestBody<F>): void => {
+        const body =
+          typeof titleOrBody === "function" ? titleOrBody : maybeBody;
+        if (body) state.current[list].push(widen(body));
+      };
+    const allHook =
+      (register: (fn: () => Promise<void>) => void) =>
+      (titleOrBody: string | WorkerBody, maybeBody?: WorkerBody): void => {
+        const body =
+          typeof titleOrBody === "function" ? titleOrBody : maybeBody;
+        if (body) register(workerHook(state.current, body));
+      };
+    return Object.assign(registrar("test"), {
+      only: registrar("only"),
+      skip: skipper(),
+      fixme: skipper(),
+      fail: skipper(),
+      describe: describeApi,
+      use: (options: UseOptions) => {
+        state.current.use = { ...state.current.use, ...options };
+      },
+      beforeEach: hook("beforeEach"),
+      afterEach: hook("afterEach"),
+      beforeAll: allHook((fn) => bunBeforeAll(fn)),
+      afterAll: allHook((fn) => bunAfterAll(fn)),
+      step: <T>(_title: string, body: () => T | Promise<T>): Promise<T> =>
+        Promise.resolve().then(body),
+      info: (): TestInfo => makeInfo(state.running ? [] : state.current.titles),
+      slow: () => {
+        state.current.timeoutMs = timeoutOf(state.current) * 3;
+      },
+      setTimeout: (timeoutMs: number) => {
+        state.current.timeoutMs = timeoutMs;
+      },
+      extend: <T extends object>(
+        fixtures: FixtureDefinitions<T, F>,
+      ): TestType<F & T> =>
+        build<F & T>([...definitions, ...toDefinitions(fixtures)]),
+    });
+  }
+
+  return build<Fixtures>([]);
+}
+
+function widen<F>(body: TestBody<F>): TestBody<Fixtures> {
+  return (fixtures, info) => body(asFixtures<F>(fixtures), info);
+}
+
+function widenDetails<F>(
+  value: TestDetails | TestBody<F>,
+): TestDetails | TestBody<Fixtures> {
+  return typeof value === "function" ? widen(value) : value;
+}
+
+/** A fresh context and page per test, as `@playwright/test` gives. */
+export function freshMode(): Mode {
+  const held: { context: BrowserContext | null } = { context: null };
+  return {
+    async setup(use, session) {
+      const context = new BrowserContext(session, use);
+      held.context = context;
+      if (use.permissions) await context.grantPermissions(use.permissions);
+      return { page: await context.newPage(), context };
+    },
+    async teardown() {
+      const { context } = held;
+      held.context = null;
+      await context?.close();
+    },
+    async dispose() {
+      const { context } = held;
+      held.context = null;
+      await context?.close();
+    },
+  };
+}

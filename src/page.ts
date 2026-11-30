@@ -1,0 +1,1531 @@
+// Playwright's `Page`, `Locator` and `FrameLocator` on a driver. Locators
+// resolve in the page: each read is one call to the page engine, which
+// also waits frame by frame for an assertion or an action's target.
+// They share one module because each returns the other.
+
+import { readFileSync, writeFileSync } from "node:fs";
+
+import type {
+  Box,
+  CDPSession,
+  ConsoleEvent,
+  DialogEvent,
+  FileChooserEvent,
+  FilePayload,
+  MediaState,
+  MouseButton,
+  PageDriver,
+  Viewport,
+  WaitUntil,
+} from "./driver.ts";
+import { nowMs, processEnv } from "./env.ts";
+import { createInput, type Keyboard, type Mouse } from "./input.ts";
+import { isRecord, number, text } from "./json.ts";
+import type { Step, TextMatch } from "./page-engine.ts";
+import { poll } from "./poll.ts";
+import { createRoute, type Route, toUrlPattern } from "./route.ts";
+import {
+  deserialize,
+  fromPage,
+  SERIALIZE,
+  toFunctionSource,
+} from "./serialize.ts";
+
+/** The viewport a page gets when its context sets none, as in Playwright. */
+export const DEFAULT_VIEWPORT: Viewport = { width: 1280, height: 720 };
+/** How long an action waits for its target by default, in milliseconds. */
+export const ACTION_TIMEOUT_MS = 10_000;
+const IS_MAC = process.platform === "darwin";
+const NEXT_FRAME =
+  "function () { return new Promise((r) => requestAnimationFrame(() => r(null))); }";
+const ENGINE_CALL =
+  "function (name, ...args) { return window.__statius[name](...args); }";
+// `(0, eval)` is an indirect eval, so the source runs in the page's
+// global scope, statements included.
+const EVAL_SOURCE = "function (source) { return (0, eval)(source); }";
+
+export type WaitState = "attached" | "detached" | "visible" | "hidden";
+export type Modifier = "Shift" | "Control" | "Alt" | "Meta" | "ControlOrMeta";
+
+export interface ClickOptions {
+  readonly button?: MouseButton;
+  readonly clickCount?: number;
+  readonly delay?: number;
+  readonly force?: boolean;
+  readonly modifiers?: readonly Modifier[];
+  readonly position?: { readonly x: number; readonly y: number };
+  readonly timeout?: number;
+  readonly trial?: boolean;
+  readonly noWaitAfter?: boolean;
+}
+
+export interface FilterOptions {
+  readonly hasText?: string | RegExp;
+  readonly hasNotText?: string | RegExp;
+  readonly has?: Locator;
+  readonly hasNot?: Locator;
+  readonly visible?: boolean;
+}
+
+export interface RoleOptions {
+  readonly name?: string | RegExp;
+  readonly exact?: boolean;
+  readonly checked?: boolean;
+  readonly pressed?: boolean;
+  readonly selected?: boolean;
+  readonly expanded?: boolean;
+  readonly disabled?: boolean;
+  readonly level?: number;
+  readonly includeHidden?: boolean;
+}
+
+export interface TextOptions {
+  readonly exact?: boolean;
+}
+
+export interface TimeoutOptions {
+  readonly timeout?: number;
+}
+
+export interface NavigateOptions extends TimeoutOptions {
+  readonly waitUntil?: WaitUntil | "networkidle";
+}
+
+export interface MediaOptions {
+  readonly media?: "screen" | "print" | null;
+  readonly colorScheme?: MediaState["colorScheme"];
+  readonly reducedMotion?: MediaState["reducedMotion"];
+  readonly forcedColors?: MediaState["forcedColors"];
+  readonly contrast?: MediaState["contrast"];
+}
+
+export interface ScreenshotOptions {
+  readonly path?: string;
+  readonly clip?: Box;
+  readonly fullPage?: boolean;
+}
+
+export type FileInput =
+  string | readonly string[] | FilePayloadInput | readonly FilePayloadInput[];
+
+export interface FilePayloadInput {
+  readonly name: string;
+  readonly mimeType: string;
+  readonly buffer: Uint8Array;
+}
+
+export interface Dialog {
+  type(): DialogEvent["type"];
+  message(): string;
+  defaultValue(): string;
+  accept(promptText?: string): Promise<void>;
+  dismiss(): Promise<void>;
+}
+
+export interface FileChooser {
+  isMultiple(): boolean;
+  page(): Page;
+  setFiles(files: FileInput): Promise<void>;
+}
+
+export interface ConsoleMessage {
+  type(): string;
+  text(): string;
+}
+
+/** The events `page.on` and `page.waitForEvent` deliver. */
+export interface PageEventMap {
+  console: ConsoleMessage;
+  pageerror: Error;
+  dialog: Dialog;
+  filechooser: FileChooser;
+  close: Page;
+}
+
+type Listener = (payload: never) => void;
+
+/** The context a page belongs to, as `page.context()` returns it. */
+export interface PageContext {
+  grantPermissions(
+    permissions: readonly string[],
+    options?: { readonly origin?: string },
+  ): Promise<void>;
+  clearPermissions(): Promise<void>;
+  addInitScript(
+    script: string | ((arg: unknown) => unknown),
+    arg?: unknown,
+  ): Promise<void>;
+  setOffline(offline: boolean): Promise<void>;
+  /** The page's DevTools session: Chromium only, as in Playwright. */
+  newCDPSession(page: Page): Promise<CDPSession>;
+  newPage(): Promise<Page>;
+  pages(): Page[];
+  close(): Promise<void>;
+}
+
+/** What a page needs from its context, so neither module imports the other. */
+interface PageOwner {
+  readonly baseUrl: string;
+  readonly engineSource: Promise<string>;
+}
+
+/** What a page starts with, from its context's options. */
+interface PageSetup {
+  readonly viewport: Viewport | null;
+  readonly deviceScaleFactor: number;
+  readonly mobile: boolean;
+  readonly hasTouch: boolean;
+  readonly locale?: string;
+  readonly timezoneId?: string;
+  readonly media: MediaOptions;
+  readonly scriptsEnabled: boolean;
+}
+
+function toTextMatch(match: string | RegExp): TextMatch {
+  return typeof match === "string"
+    ? match
+    : { source: match.source, flags: match.flags };
+}
+
+function describeMatch(match: string | RegExp): string {
+  return typeof match === "string" ? `'${match}'` : String(match);
+}
+
+function toFilePayloads(files: FileInput): FilePayload[] {
+  const list: readonly (string | FilePayloadInput)[] =
+    typeof files === "string" ? [files] : "buffer" in files ? [files] : files;
+  return list.map((file) =>
+    typeof file === "string"
+      ? {
+          name: file.split("/").pop() ?? file,
+          mimeType: Bun.file(file).type,
+          buffer: readFileSync(file),
+        }
+      : file,
+  );
+}
+
+function toFileWire(
+  files: readonly FilePayload[],
+): { name: string; mimeType: string; data: string }[] {
+  return files.map((file) => ({
+    name: file.name,
+    mimeType: file.mimeType,
+    data: Buffer.from(file.buffer).toString("base64"),
+  }));
+}
+
+// compat: Playwright's clock takes a duration as milliseconds, or as
+// "mm:ss" or "hh:mm:ss".
+function toClockMs(value: number | string): number {
+  if (typeof value === "number") return value;
+  return (
+    value.split(":").reduce((total, part) => total * 60 + Number(part), 0) *
+    1000
+  );
+}
+
+function toKeyName(modifier: Modifier): string {
+  return modifier === "ControlOrMeta"
+    ? IS_MAC
+      ? "Meta"
+      : "Control"
+    : modifier;
+}
+
+interface StorageArea {
+  getItem(key: string): Promise<string | null>;
+  setItem(key: string, value: string): Promise<void>;
+  removeItem(key: string): Promise<void>;
+  clear(): Promise<void>;
+}
+
+interface PageClock {
+  install(options?: { readonly time?: number | string | Date }): Promise<void>;
+  runFor(duration: number | string): Promise<void>;
+  fastForward(duration: number | string): Promise<void>;
+  setSystemTime(time: number | string | Date): Promise<void>;
+}
+
+/**
+ * Playwright's `Page`: a tab to navigate, query with locators, and drive
+ * with input.
+ */
+// eslint-disable-next-line no-restricted-syntax -- Playwright's Page is a class users hold and `expect` checks by identity
+export class Page {
+  readonly keyboard: Keyboard;
+  readonly mouse: Mouse;
+  readonly touchscreen: { tap(x: number, y: number): Promise<void> };
+  readonly clock: PageClock;
+  readonly localStorage: StorageArea;
+  readonly sessionStorage: StorageArea;
+  /** The driver underneath, for a test that needs the raw protocol. */
+  readonly driver: PageDriver;
+  private readonly owner: PageOwner;
+  private readonly contextRef: () => PageContext;
+  private viewport: Viewport = DEFAULT_VIEWPORT;
+  private deviceScaleFactor = 1;
+  private mobile = false;
+  private media: MediaState = {
+    media: null,
+    colorScheme: null,
+    reducedMotion: null,
+    forcedColors: null,
+    contrast: null,
+  };
+  private readonly initScripts: string[] = [];
+  private readonly listeners = new Map<string, Set<Listener>>();
+  private readonly routes: {
+    readonly pattern: RegExp;
+    readonly handler: (route: Route) => unknown;
+  }[] = [];
+  private closed = false;
+  private scriptsEnabled = true;
+
+  /** Replaced by a host page that remounts instead of navigating. */
+  goto: (url: string, options?: NavigateOptions) => Promise<null> = (
+    url,
+    options,
+  ) => this.navigate(url, options);
+  reload: (options?: NavigateOptions) => Promise<null> = async () => {
+    await this.driver.reload();
+    await this.install();
+    return null;
+  };
+
+  constructor(
+    driver: PageDriver,
+    owner: PageOwner,
+    context: () => PageContext,
+  ) {
+    this.driver = driver;
+    this.owner = owner;
+    this.contextRef = context;
+    const input = createInput(driver);
+    this.keyboard = input.keyboard;
+    this.mouse = input.mouse;
+    this.touchscreen = { tap: (x, y) => driver.tap(x, y) };
+    this.localStorage = this.storage("localStorage");
+    this.sessionStorage = this.storage("sessionStorage");
+    this.clock = {
+      install: async (options = {}) => {
+        const time =
+          options.time === undefined ? null : new Date(options.time).getTime();
+        const call = `window.__statius?.installClock(${JSON.stringify(time ?? undefined) ?? ""})`;
+        await this.addInitScript(call);
+        await this.driver.call(EVAL_SOURCE, [call]);
+      },
+      runFor: (duration) => this.engine("runClock", toClockMs(duration)),
+      fastForward: (duration) => this.engine("runClock", toClockMs(duration)),
+      setSystemTime: (time) =>
+        this.engine("setClockTime", new Date(time).getTime()),
+    };
+    driver.on("console", (event: ConsoleEvent) =>
+      this.emit("console", {
+        type: () => event.type,
+        text: () => event.text,
+      }),
+    );
+    driver.on("pageerror", (error) => this.emit("pageerror", error));
+    driver.on("filechooser", (event: FileChooserEvent) =>
+      this.emit("filechooser", {
+        isMultiple: () => event.multiple,
+        page: () => this,
+        setFiles: (files) => event.setFiles(toFilePayloads(files)),
+      }),
+    );
+    driver.on("dialog", (event: DialogEvent) => {
+      let handled = false;
+      const answer = (accept: boolean, promptText?: string) => {
+        handled = true;
+        return this.driver.answerDialog(accept, promptText);
+      };
+      const dialog: Dialog = {
+        type: () => event.type,
+        message: () => event.message,
+        defaultValue: () => event.defaultValue,
+        accept: (promptText) => answer(true, promptText),
+        dismiss: () => answer(false),
+      };
+      // compat: Playwright dismisses a dialog nobody listens for. Count the
+      // listeners before emitting, since a `waitForEvent` listener removes
+      // itself when it fires.
+      const heard = (this.listeners.get("dialog")?.size ?? 0) > 0;
+      this.emit("dialog", dialog);
+      if (!heard && !handled) void dialog.dismiss();
+    });
+    driver.on("detached", () => {
+      this.closed = true;
+      this.emit("close", this);
+    });
+  }
+
+  /** Installs the page engine and the context's settings. */
+  async setUp(setup: PageSetup): Promise<void> {
+    this.deviceScaleFactor = setup.deviceScaleFactor;
+    this.mobile = setup.mobile;
+    await this.driver.addInitScript(await this.owner.engineSource);
+    if (setup.hasTouch) await this.driver.setTouch(true);
+    if (setup.locale) await this.driver.setLocale(setup.locale);
+    if (setup.timezoneId) await this.driver.setTimezone(setup.timezoneId);
+    await this.setViewportSize(setup.viewport ?? DEFAULT_VIEWPORT);
+    const { colorScheme, reducedMotion, forcedColors, contrast } = setup.media;
+    if (colorScheme ?? reducedMotion ?? forcedColors ?? contrast)
+      await this.emulateMedia(setup.media);
+    // Last, since a frame wait above needs the page's scripts to run.
+    if (!setup.scriptsEnabled) {
+      this.scriptsEnabled = false;
+      await this.driver.setScriptsEnabled(false);
+    }
+  }
+
+  context(): PageContext {
+    return this.contextRef();
+  }
+
+  private emit<K extends keyof PageEventMap>(
+    event: K,
+    payload: PageEventMap[K],
+  ): void {
+    for (const listener of this.listeners.get(event) ?? [])
+      (listener satisfies Listener)(fromPage<never>(payload));
+  }
+
+  on<K extends keyof PageEventMap>(
+    event: K,
+    listener: (payload: PageEventMap[K]) => unknown,
+  ): this {
+    let set = this.listeners.get(event);
+    if (!set) this.listeners.set(event, (set = new Set()));
+    set.add(listener);
+    return this;
+  }
+
+  once<K extends keyof PageEventMap>(
+    event: K,
+    listener: (payload: PageEventMap[K]) => unknown,
+  ): this {
+    const wrapper = (payload: PageEventMap[K]): void => {
+      this.off(event, wrapper);
+      listener(payload);
+    };
+    return this.on(event, wrapper);
+  }
+
+  off<K extends keyof PageEventMap>(
+    event: K,
+    listener: (payload: PageEventMap[K]) => unknown,
+  ): this {
+    this.listeners.get(event)?.delete(listener);
+    return this;
+  }
+
+  removeListener<K extends keyof PageEventMap>(
+    event: K,
+    listener: (payload: PageEventMap[K]) => unknown,
+  ): this {
+    return this.off(event, listener);
+  }
+
+  removeAllListeners(event?: keyof PageEventMap): this {
+    if (event) this.listeners.delete(event);
+    else this.listeners.clear();
+    return this;
+  }
+
+  waitForEvent<K extends keyof PageEventMap>(
+    event: K,
+    options:
+      | (TimeoutOptions & {
+          readonly predicate?: (payload: PageEventMap[K]) => boolean;
+        })
+      | ((payload: PageEventMap[K]) => boolean) = {},
+  ): Promise<PageEventMap[K]> {
+    const opts =
+      typeof options === "function" ? { predicate: options } : options;
+    return new Promise((resolve, reject) => {
+      const listener = (payload: PageEventMap[K]): void => {
+        if (opts.predicate && !opts.predicate(payload)) return;
+        clearTimeout(timer);
+        this.off(event, listener);
+        resolve(payload);
+      };
+      const timer = setTimeout(() => {
+        this.off(event, listener);
+        reject(new Error(`waitForEvent("${event}"): timed out`));
+      }, opts.timeout ?? ACTION_TIMEOUT_MS);
+      this.on(event, listener);
+    });
+  }
+
+  /** Calls the page engine's `name` with `args`. */
+  /**
+   * How long the page may wait in itself, out of `remainingMs`. With the
+   * page's scripts off, its timers and frames never fire, so it checks
+   * once and the caller polls instead.
+   */
+  inPageWaitMs(remainingMs: number): number {
+    return this.scriptsEnabled ? Math.max(0, remainingMs) : 0;
+  }
+
+  async engine<T>(name: string, ...args: readonly unknown[]): Promise<T> {
+    return fromPage<T>(await this.driver.call(ENGINE_CALL, [name, ...args]));
+  }
+
+  async evaluate<R, A = undefined>(
+    fn: ((arg: A) => R) | string,
+    arg?: A,
+  ): Promise<Awaited<R>> {
+    if (typeof fn === "string")
+      return fromPage<Awaited<R>>(await this.driver.call(EVAL_SOURCE, [fn]));
+    const value = await this.driver.call(
+      `function (arg) { return Promise.resolve((${toFunctionSource(fn)})(arg)).then(${SERIALIZE}); }`,
+      [arg],
+    );
+    return fromPage<Awaited<R>>(deserialize(value));
+  }
+
+  evaluateHandle(): Promise<never> {
+    return Promise.reject(
+      new Error("evaluateHandle is not supported: return a value instead"),
+    );
+  }
+
+  /** Installs the page engine in a document that lacks it. */
+  async install(): Promise<void> {
+    const has = await this.driver.call(
+      "function () { return typeof window.__statius === 'object'; }",
+      [],
+    );
+    if (has !== true)
+      await this.driver.call(EVAL_SOURCE, [await this.owner.engineSource]);
+  }
+
+  async navigate(url: string, options: NavigateOptions = {}): Promise<null> {
+    // With no base URL, `url` must be absolute, as in Playwright.
+    const target = new URL(url, this.owner.baseUrl || undefined).href;
+    const waitUntil =
+      options.waitUntil === "networkidle" || options.waitUntil === undefined
+        ? "load"
+        : options.waitUntil;
+    await this.driver.navigate(target, waitUntil);
+    if (waitUntil !== "commit") await this.install();
+    return null;
+  }
+
+  /** History steps, same-document ones included, wait for the URL to move. */
+  private async traverse(delta: number): Promise<null> {
+    const before = this.driver.url();
+    await this.driver.call("function (d) { history.go(d); }", [delta]);
+    try {
+      await poll(
+        () => Promise.resolve(this.driver.url() !== before),
+        5_000,
+        "history",
+      );
+    } catch {
+      return null;
+    }
+    await this.install();
+    return null;
+  }
+
+  goBack(): Promise<null> {
+    return this.traverse(-1);
+  }
+
+  goForward(): Promise<null> {
+    return this.traverse(1);
+  }
+
+  url(): string {
+    return this.driver.url();
+  }
+
+  async title(): Promise<string> {
+    return String(
+      await this.driver.call("function () { return document.title; }", []),
+    );
+  }
+
+  async content(): Promise<string> {
+    return String(
+      await this.driver.call(
+        "function () { return document.documentElement.outerHTML; }",
+        [],
+      ),
+    );
+  }
+
+  async setContent(html: string): Promise<void> {
+    await this.driver.call(
+      "function (h) { document.open(); document.write(h); document.close(); }",
+      [html],
+    );
+    await this.install();
+  }
+
+  async waitForLoadState(): Promise<void> {}
+
+  async waitForURL(
+    url: string | RegExp,
+    options: TimeoutOptions = {},
+  ): Promise<void> {
+    await poll(
+      () => {
+        const current = this.url();
+        return Promise.resolve(
+          typeof url === "string"
+            ? current.endsWith(url) || current === url
+            : url.test(current),
+        );
+      },
+      options.timeout ?? ACTION_TIMEOUT_MS,
+      `waitForURL(${String(url)})`,
+    );
+  }
+
+  async waitForTimeout(timeoutMs: number): Promise<void> {
+    await Bun.sleep(timeoutMs);
+  }
+
+  async waitForFunction<R, A = undefined>(
+    fn: ((arg: A) => R) | string,
+    arg?: A,
+    options: TimeoutOptions & { readonly polling?: number | "raf" } = {},
+  ): Promise<{ jsonValue(): Promise<Awaited<R>>; dispose(): Promise<void> }> {
+    let value: Awaited<R> | undefined;
+    await poll(
+      async () => {
+        value = await this.evaluate(fn, arg);
+        return Boolean(value);
+      },
+      options.timeout ?? ACTION_TIMEOUT_MS,
+      "waitForFunction",
+    );
+    return {
+      jsonValue: () => Promise.resolve(fromPage<Awaited<R>>(value)),
+      dispose: () => Promise.resolve(),
+    };
+  }
+
+  async waitForSelector(
+    selector: string,
+    options: TimeoutOptions & { readonly state?: WaitState } = {},
+  ): Promise<null> {
+    await this.locator(selector).waitFor({
+      state: options.state ?? "visible",
+      ...(options.timeout === undefined ? {} : { timeout: options.timeout }),
+    });
+    return null;
+  }
+
+  viewportSize(): Viewport {
+    return { ...this.viewport };
+  }
+
+  async setViewportSize(size: Viewport): Promise<void> {
+    this.viewport = { width: size.width, height: size.height };
+    await this.driver.setViewport(
+      this.viewport,
+      this.deviceScaleFactor,
+      this.mobile,
+    );
+    // The resize lands with the next frame; resize listeners run before
+    // it. With the page's scripts off no frame callback runs, so only
+    // layout, which the next read forces, can follow the resize.
+    if (this.scriptsEnabled) await this.driver.call(NEXT_FRAME, []);
+  }
+
+  async emulateMedia(options: MediaOptions = {}): Promise<void> {
+    this.media = {
+      media: options.media === undefined ? this.media.media : options.media,
+      colorScheme:
+        options.colorScheme === undefined
+          ? this.media.colorScheme
+          : options.colorScheme,
+      reducedMotion:
+        options.reducedMotion === undefined
+          ? this.media.reducedMotion
+          : options.reducedMotion,
+      forcedColors:
+        options.forcedColors === undefined
+          ? this.media.forcedColors
+          : options.forcedColors,
+      contrast:
+        options.contrast === undefined ? this.media.contrast : options.contrast,
+    };
+    await this.driver.emulateMedia(this.media);
+  }
+
+  async addInitScript<A>(
+    script:
+      | ((arg: A) => unknown)
+      | string
+      | { readonly path?: string; readonly content?: string },
+    arg?: A,
+  ): Promise<void> {
+    const source =
+      typeof script === "function"
+        ? `(${script.toString()})(${arg === undefined ? "undefined" : JSON.stringify(arg)})`
+        : typeof script === "string"
+          ? script
+          : (script.content ??
+            (script.path ? await Bun.file(script.path).text() : ""));
+    this.initScripts.push(await this.driver.addInitScript(source));
+  }
+
+  async clearInitScripts(): Promise<void> {
+    for (const id of this.initScripts.splice(0))
+      await this.driver.removeInitScript(id);
+  }
+
+  async addStyleTag(options: {
+    readonly content?: string;
+    readonly path?: string;
+    readonly url?: string;
+  }): Promise<null> {
+    const content = options.path
+      ? await Bun.file(options.path).text()
+      : (options.content ?? "");
+    await this.driver.call(ADD_STYLE, [content, options.url ?? null]);
+    return null;
+  }
+
+  async addScriptTag(options: {
+    readonly content?: string;
+    readonly path?: string;
+    readonly url?: string;
+  }): Promise<null> {
+    if (options.url) {
+      await this.driver.call(ADD_SCRIPT_URL, [options.url]);
+      return null;
+    }
+    const content = options.path
+      ? await Bun.file(options.path).text()
+      : (options.content ?? "");
+    await this.driver.call(EVAL_SOURCE, [content]);
+    return null;
+  }
+
+  async screenshot(options: ScreenshotOptions = {}): Promise<Buffer> {
+    // Playwright waits for web fonts before it captures.
+    await this.driver.call(
+      "function () { return document.fonts.ready.then(() => null); }",
+      [],
+    );
+    const png = Buffer.from(
+      await this.driver.screenshot(
+        options.clip ?? null,
+        options.fullPage ?? false,
+      ),
+    );
+    if (options.path) writeFileSync(options.path, png);
+    return png;
+  }
+
+  async bringToFront(): Promise<void> {}
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  async close(
+    options: { readonly runBeforeUnload?: boolean } = {},
+  ): Promise<void> {
+    if (this.closed) return;
+    if (!options.runBeforeUnload) this.closed = true;
+    await this.driver.close(options.runBeforeUnload ?? false);
+  }
+
+  locator(selector: string, options?: FilterOptions): Locator {
+    return new Locator(this, []).locator(selector, options);
+  }
+  getByTestId(id: string | RegExp): Locator {
+    return new Locator(this, []).getByTestId(id);
+  }
+  getByRole(role: string, options?: RoleOptions): Locator {
+    return new Locator(this, []).getByRole(role, options);
+  }
+  getByText(text: string | RegExp, options?: TextOptions): Locator {
+    return new Locator(this, []).getByText(text, options);
+  }
+  getByLabel(text: string | RegExp, options?: TextOptions): Locator {
+    return new Locator(this, []).getByLabel(text, options);
+  }
+  getByPlaceholder(text: string | RegExp, options?: TextOptions): Locator {
+    return new Locator(this, []).getByPlaceholder(text, options);
+  }
+  getByAltText(text: string | RegExp, options?: TextOptions): Locator {
+    return new Locator(this, []).getByAltText(text, options);
+  }
+  getByTitle(text: string | RegExp, options?: TextOptions): Locator {
+    return new Locator(this, []).getByTitle(text, options);
+  }
+  frameLocator(selector: string): FrameLocator {
+    return new FrameLocator(
+      this,
+      [{ kind: "frame", selector }],
+      `frameLocator('${selector}')`,
+    );
+  }
+
+  // Selector shorthands act on the first match, as Playwright's do.
+  click(selector: string, options?: ClickOptions): Promise<void> {
+    return this.locator(selector).first().click(options);
+  }
+  dblclick(selector: string, options?: ClickOptions): Promise<void> {
+    return this.locator(selector).first().dblclick(options);
+  }
+  hover(selector: string, options?: ClickOptions): Promise<void> {
+    return this.locator(selector).first().hover(options);
+  }
+  focus(selector: string): Promise<void> {
+    return this.locator(selector).first().focus();
+  }
+  fill(selector: string, value: string): Promise<void> {
+    return this.locator(selector).first().fill(value);
+  }
+  press(selector: string, key: string): Promise<void> {
+    return this.locator(selector).first().press(key);
+  }
+  textContent(selector: string): Promise<string | null> {
+    return this.locator(selector).first().textContent();
+  }
+  innerText(selector: string): Promise<string> {
+    return this.locator(selector).first().innerText();
+  }
+  getAttribute(selector: string, name: string): Promise<string | null> {
+    return this.locator(selector).first().getAttribute(name);
+  }
+  isVisible(selector: string): Promise<boolean> {
+    return this.locator(selector).first().isVisible();
+  }
+  dispatchEvent(
+    selector: string,
+    type: string,
+    init?: Readonly<Record<string, unknown>>,
+  ): Promise<void> {
+    return this.locator(selector).first().dispatchEvent(type, init);
+  }
+  $eval<R, A = undefined, E extends Element = HTMLElement>(
+    selector: string,
+    fn: (element: E, arg: A) => R,
+    arg?: A,
+  ): Promise<Awaited<R>> {
+    return this.locator(selector).first().evaluate(fn, arg);
+  }
+  $$eval<R, A = undefined, E extends Element = HTMLElement>(
+    selector: string,
+    fn: (elements: E[], arg: A) => R,
+    arg?: A,
+  ): Promise<Awaited<R>> {
+    return this.locator(selector).evaluateAll(fn, arg);
+  }
+
+  async route(
+    url: string | RegExp,
+    handler: (route: Route) => unknown,
+  ): Promise<void> {
+    this.routes.unshift({ pattern: toUrlPattern(url), handler });
+    await this.driver.route(async (request) => {
+      const match = this.routes.find((r) => r.pattern.test(request.url));
+      if (!match) return { kind: "continue" };
+      const { route, decision } = createRoute(request);
+      await match.handler(route);
+      return decision;
+    });
+  }
+
+  async unrouteAll(): Promise<void> {
+    if (this.routes.length === 0) return;
+    this.routes.length = 0;
+    await this.driver.route(null);
+  }
+
+  async setOffline(offline: boolean): Promise<void> {
+    await this.driver.setOffline(offline);
+  }
+
+  private storage(kind: "localStorage" | "sessionStorage"): StorageArea {
+    const call = (method: string, ...args: string[]): Promise<unknown> =>
+      this.driver.call(
+        "function (kind, method, args) { return window[kind][method](...args); }",
+        [kind, method, args],
+      );
+    return {
+      getItem: async (key) => {
+        const value = await call("getItem", key);
+        return typeof value === "string" ? value : null;
+      },
+      setItem: async (key, value) => {
+        await call("setItem", key, value);
+      },
+      removeItem: async (key) => {
+        await call("removeItem", key);
+      },
+      clear: async () => {
+        await call("clear");
+      },
+    };
+  }
+
+  /** Holds `modifiers` down while `action` runs. */
+  async withModifiers(
+    modifiers: readonly Modifier[] | undefined,
+    action: () => Promise<void>,
+  ): Promise<void> {
+    const keys = (modifiers ?? []).map(toKeyName);
+    for (const key of keys) await this.keyboard.down(key);
+    try {
+      await action();
+    } finally {
+      for (const key of keys.reverse()) await this.keyboard.up(key);
+    }
+  }
+}
+
+// compat: Playwright waits for a sheet's load event, a task later even
+// for inline CSS. This waits a frame too, since Chrome restyles the
+// viewport's scrollbar there.
+const ADD_STYLE = `function (content, url) {
+  return new Promise((resolve, reject) => {
+    if (url) {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = url;
+      link.onload = () => resolve(null);
+      link.onerror = reject;
+      document.head.append(link);
+      return;
+    }
+    const style = document.createElement("style");
+    style.textContent = content;
+    style.onload = () => requestAnimationFrame(() => resolve(null));
+    style.onerror = reject;
+    document.head.append(style);
+  });
+}`;
+
+const ADD_SCRIPT_URL = `function (src) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = src;
+    script.onload = () => resolve(null);
+    script.onerror = reject;
+    document.head.append(script);
+  });
+}`;
+
+const WITH_ELEMENT = (fnSource: string): string =>
+  `function (steps, desc, arg) { const el = window.__statius.resolveOne(steps, desc); if (!el) return { missing: true }; return Promise.resolve((${fnSource})(el, arg)).then((v) => ({ v: (${SERIALIZE})(v) })); }`;
+
+const WITH_ELEMENTS = (fnSource: string): string =>
+  `function (steps, arg) { return Promise.resolve((${fnSource})(window.__statius.resolve(steps), arg)).then(${SERIALIZE}); }`;
+
+// compat: as Playwright does, a fill sets the value of the inputs no
+// keyboard could type into (date, color, range), and selects any other
+// field's text so typing replaces it.
+const FILL = `function (el, value) {
+  const setTypes = ["date", "time", "datetime-local", "month", "week", "color", "range"];
+  if (el.tagName === "INPUT" && setTypes.includes(el.type)) {
+    el.value = value;
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return "set";
+  }
+  el.focus();
+  if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") el.select();
+  else {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const selection = getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+  }
+  return "type";
+}`;
+
+const DISPATCH_EVENT = `function (el, [type, init]) {
+  const base = { bubbles: true, cancelable: true, composed: true, ...init };
+  const is = (...prefixes) => prefixes.some((p) => type.startsWith(p));
+  let event;
+  if (is("pointer")) event = new PointerEvent(type, base);
+  else if (is("click", "dblclick", "mouse", "contextmenu", "auxclick")) event = new MouseEvent(type, base);
+  else if (is("key")) event = new KeyboardEvent(type, base);
+  else if (is("focus", "blur")) event = new FocusEvent(type, base);
+  else if (is("drag", "drop")) event = new DragEvent(type, base);
+  else if (type === "wheel") event = new WheelEvent(type, base);
+  else event = new Event(type, base);
+  el.dispatchEvent(event);
+}`;
+
+const SET_INPUT_FILES = `function (input, items) {
+  const transfer = new DataTransfer();
+  for (const item of items) {
+    const bytes = Uint8Array.from(atob(item.data), (c) => c.charCodeAt(0));
+    transfer.items.add(new File([bytes], item.name, { type: item.mimeType }));
+  }
+  input.files = transfer.files;
+  input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+}`;
+
+const SELECT_OPTION = `function (el, wanted) {
+  const picked = [...el.options].filter((option, i) =>
+    wanted.some((w) => w.value === option.value || w.label === option.label || w.index === i));
+  for (const option of el.options) option.selected = picked.includes(option);
+  el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return picked.map((option) => option.value);
+}`;
+
+const SELECT_TEXT = `function (el) {
+  if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") { el.select(); return; }
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  getSelection()?.removeAllRanges();
+  getSelection()?.addRange(range);
+}`;
+
+export interface OptionChoice {
+  readonly value?: string;
+  readonly label?: string;
+  readonly index?: number;
+}
+
+/**
+ * Playwright's `Locator`: a query that resolves in the page each time
+ * it's used.
+ */
+// eslint-disable-next-line no-restricted-syntax -- Playwright's Locator is a class users chain and `expect` checks by identity
+export class Locator {
+  readonly pageRef: Page;
+  readonly steps: readonly Step[];
+  readonly description: string;
+
+  constructor(page: Page, steps: readonly Step[], description = "locator") {
+    this.pageRef = page;
+    this.steps = steps;
+    this.description = description;
+  }
+
+  page(): Page {
+    return this.pageRef;
+  }
+
+  toString(): string {
+    return this.description;
+  }
+
+  private with(step: Step, description: string): Locator {
+    const prefix = this.steps.length ? `${this.description}.` : "";
+    return new Locator(
+      this.pageRef,
+      [...this.steps, step],
+      `${prefix}${description}`,
+    );
+  }
+
+  locator(selector: string | Locator, options?: FilterOptions): Locator {
+    const next =
+      typeof selector === "string"
+        ? this.with({ kind: "css", selector }, `locator('${selector}')`)
+        : new Locator(
+            this.pageRef,
+            [...this.steps, ...selector.steps],
+            `${this.description}.locator(${selector.description})`,
+          );
+    return options ? next.filter(options) : next;
+  }
+  getByTestId(id: string | RegExp): Locator {
+    return this.with(
+      { kind: "testid", id: toTextMatch(id) },
+      `getByTestId(${describeMatch(id)})`,
+    );
+  }
+  getByRole(role: string, options: RoleOptions = {}): Locator {
+    const { name, ...rest } = options;
+    return this.with(
+      {
+        kind: "role",
+        role,
+        ...rest,
+        ...(name === undefined ? {} : { name: toTextMatch(name) }),
+      },
+      `getByRole('${role}'${name === undefined ? "" : `, { name: ${describeMatch(name)} }`})`,
+    );
+  }
+  private byText(
+    kind: "text" | "label" | "placeholder" | "alt" | "title",
+    method: string,
+    match: string | RegExp,
+    options: TextOptions,
+  ): Locator {
+    return this.with(
+      {
+        kind,
+        text: toTextMatch(match),
+        ...(options.exact === undefined ? {} : { exact: options.exact }),
+      },
+      `${method}(${describeMatch(match)})`,
+    );
+  }
+  getByText(text: string | RegExp, options: TextOptions = {}): Locator {
+    return this.byText("text", "getByText", text, options);
+  }
+  getByLabel(text: string | RegExp, options: TextOptions = {}): Locator {
+    return this.byText("label", "getByLabel", text, options);
+  }
+  getByPlaceholder(text: string | RegExp, options: TextOptions = {}): Locator {
+    return this.byText("placeholder", "getByPlaceholder", text, options);
+  }
+  getByAltText(text: string | RegExp, options: TextOptions = {}): Locator {
+    return this.byText("alt", "getByAltText", text, options);
+  }
+  getByTitle(text: string | RegExp, options: TextOptions = {}): Locator {
+    return this.byText("title", "getByTitle", text, options);
+  }
+  first(): Locator {
+    return this.with({ kind: "nth", n: 0 }, "first()");
+  }
+  last(): Locator {
+    return this.with({ kind: "nth", n: -1 }, "last()");
+  }
+  nth(n: number): Locator {
+    return this.with({ kind: "nth", n }, `nth(${n})`);
+  }
+  filter(options: FilterOptions): Locator {
+    return this.with(
+      {
+        kind: "filter",
+        ...(options.hasText === undefined
+          ? {}
+          : { hasText: toTextMatch(options.hasText) }),
+        ...(options.hasNotText === undefined
+          ? {}
+          : { hasNotText: toTextMatch(options.hasNotText) }),
+        ...(options.has ? { has: [...options.has.steps] } : {}),
+        ...(options.hasNot ? { hasNot: [...options.hasNot.steps] } : {}),
+        ...(options.visible === undefined ? {} : { visible: options.visible }),
+      },
+      "filter(…)",
+    );
+  }
+  and(other: Locator): Locator {
+    return this.with(
+      { kind: "and", steps: [...other.steps] },
+      `and(${other.description})`,
+    );
+  }
+  or(other: Locator): Locator {
+    return this.with(
+      { kind: "or", steps: [...other.steps] },
+      `or(${other.description})`,
+    );
+  }
+  contentFrame(): FrameLocator {
+    return new FrameLocator(
+      this.pageRef,
+      [...this.steps, { kind: "frame" }],
+      `${this.description}.contentFrame()`,
+    );
+  }
+  frameLocator(selector: string): FrameLocator {
+    return new FrameLocator(
+      this.pageRef,
+      [...this.steps, { kind: "frame", selector }],
+      `${this.description}.frameLocator('${selector}')`,
+    );
+  }
+
+  /**
+   * Evaluates `fnSource(element, arg)` once the locator resolves to
+   * one element.
+   */
+  private async withElement(
+    fnSource: string,
+    arg: unknown,
+    timeoutMs = ACTION_TIMEOUT_MS,
+  ): Promise<unknown> {
+    let value: unknown;
+    await poll(
+      async () => {
+        const reply = await this.pageRef.driver.call(WITH_ELEMENT(fnSource), [
+          this.steps,
+          this.description,
+          arg,
+        ]);
+        if (!isRecord(reply) || reply.missing === true) return false;
+        value = deserialize(reply.v);
+        return true;
+      },
+      timeoutMs,
+      `waiting for ${this.description}`,
+    );
+    return value;
+  }
+
+  async evaluate<R, A = undefined, E extends Element = HTMLElement>(
+    fn: (element: E, arg: A) => R,
+    arg?: A,
+    options: TimeoutOptions = {},
+  ): Promise<Awaited<R>> {
+    return fromPage<Awaited<R>>(
+      await this.withElement(toFunctionSource(fn), arg, options.timeout),
+    );
+  }
+
+  async evaluateAll<R, A = undefined, E extends Element = HTMLElement>(
+    fn: (elements: E[], arg: A) => R,
+    arg?: A,
+  ): Promise<Awaited<R>> {
+    const value = await this.pageRef.driver.call(
+      WITH_ELEMENTS(toFunctionSource(fn)),
+      [this.steps, arg],
+    );
+    return fromPage<Awaited<R>>(deserialize(value));
+  }
+
+  async count(): Promise<number> {
+    const value = await this.pageRef.driver.call(
+      "function (steps) { return window.__statius.resolve(steps).length; }",
+      [this.steps],
+    );
+    return typeof value === "number" ? value : 0;
+  }
+
+  async all(): Promise<Locator[]> {
+    const count = await this.count();
+    return Array.from({ length: count }, (_, i) => this.nth(i));
+  }
+
+  allTextContents(): Promise<string[]> {
+    return this.evaluateAll((elements: Element[]) =>
+      elements.map((el) => el.textContent ?? ""),
+    );
+  }
+  allInnerTexts(): Promise<string[]> {
+    return this.evaluateAll((elements: HTMLElement[]) =>
+      elements.map((el) => el.innerText),
+    );
+  }
+  textContent(options?: TimeoutOptions): Promise<string | null> {
+    return this.evaluate((el: Element) => el.textContent, undefined, options);
+  }
+  innerText(options?: TimeoutOptions): Promise<string> {
+    return this.evaluate((el: HTMLElement) => el.innerText, undefined, options);
+  }
+  innerHTML(options?: TimeoutOptions): Promise<string> {
+    return this.evaluate((el: Element) => el.innerHTML, undefined, options);
+  }
+  getAttribute(name: string, options?: TimeoutOptions): Promise<string | null> {
+    return this.evaluate(
+      (el: Element, attribute: string) => el.getAttribute(attribute),
+      name,
+      options,
+    );
+  }
+  inputValue(options?: TimeoutOptions): Promise<string> {
+    return this.evaluate(
+      (el: HTMLInputElement) => el.value,
+      undefined,
+      options,
+    );
+  }
+  async boundingBox(options: TimeoutOptions = {}): Promise<Box | null> {
+    const box = await this.withElement(
+      "(el) => window.__statius.boundingBox(el)",
+      undefined,
+      options.timeout,
+    );
+    const x = number(box, "x");
+    const y = number(box, "y");
+    const width = number(box, "width");
+    const height = number(box, "height");
+    if (x === undefined || y === undefined) return null;
+    return { x, y, width: width ?? 0, height: height ?? 0 };
+  }
+  async ariaSnapshot(options: TimeoutOptions = {}): Promise<string> {
+    return String(
+      await this.withElement(
+        "(el) => window.__statius.ariaSnapshot(el)",
+        undefined,
+        options.timeout,
+      ),
+    );
+  }
+  async isChecked(): Promise<boolean> {
+    return (
+      (await this.withElement(
+        "(el) => window.__statius.checkedState(el)",
+        undefined,
+      )) === true
+    );
+  }
+  async isDisabled(): Promise<boolean> {
+    return (
+      (await this.withElement(
+        "(el) => window.__statius.isDisabled(el)",
+        undefined,
+      )) === true
+    );
+  }
+  async isEnabled(): Promise<boolean> {
+    return !(await this.isDisabled());
+  }
+  async isEditable(): Promise<boolean> {
+    return (
+      (await this.withElement(
+        `(el) => !el.disabled && !el.readOnly && el.getAttribute("aria-readonly") !== "true"`,
+        undefined,
+      )) === true
+    );
+  }
+  async isVisible(): Promise<boolean> {
+    return (
+      (await this.pageRef.driver.call(
+        "function (steps, desc) { const el = window.__statius.resolveOne(steps, desc); return !!el && window.__statius.isVisible(el); }",
+        [this.steps, this.description],
+      )) === true
+    );
+  }
+  async isHidden(): Promise<boolean> {
+    return !(await this.isVisible());
+  }
+
+  async waitFor(
+    options: TimeoutOptions & { readonly state?: WaitState } = {},
+  ): Promise<void> {
+    const state = options.state ?? "visible";
+    await poll(
+      async () => {
+        const reply = await this.pageRef.driver.call(
+          "function (steps) { const all = window.__statius.resolve(steps); return { n: all.length, visible: all.length === 1 && window.__statius.isVisible(all[0]) }; }",
+          [this.steps],
+        );
+        const count = number(reply, "n") ?? 0;
+        const visible = isRecord(reply) && reply.visible === true;
+        if (count > 1 && state !== "detached")
+          throw new Error(
+            `strict mode violation: ${this.description} resolved to ${count} elements`,
+          );
+        if (state === "attached") return count === 1;
+        if (state === "detached") return count === 0;
+        if (state === "visible") return visible;
+        return !visible;
+      },
+      options.timeout ?? ACTION_TIMEOUT_MS,
+      `${this.description}.waitFor(${state})`,
+    );
+  }
+
+  /**
+   * Waits until the element can take a pointer action, and returns
+   * the point.
+   */
+  private async actionPoint(
+    options: ClickOptions & { readonly enabled?: boolean },
+  ): Promise<{ readonly x: number; readonly y: number }> {
+    let point: { x: number; y: number } | undefined;
+    const timeoutMs = options.timeout ?? ACTION_TIMEOUT_MS;
+    const deadline = nowMs() + timeoutMs;
+    await poll(
+      async () => {
+        const reply = await this.pageRef.engine<unknown>(
+          "actionPointUntil",
+          this.steps,
+          this.description,
+          {
+            force: options.force ?? false,
+            position: options.position ?? null,
+            enabled: options.enabled ?? false,
+            // STATIUS_QUIET=0 waits two frames before every action, as
+            // Playwright does.
+            quiet: processEnv().STATIUS_QUIET !== "0",
+          },
+          this.pageRef.inPageWaitMs(deadline - nowMs()),
+        );
+        const x = number(reply, "x");
+        const y = number(reply, "y");
+        if (
+          !isRecord(reply) ||
+          reply.ok !== true ||
+          x === undefined ||
+          y === undefined
+        )
+          throw new Error(
+            text(reply, "reason") ?? text(reply, "error") ?? "not actionable",
+          );
+        point = { x, y };
+        return true;
+      },
+      timeoutMs,
+      `waiting for ${this.description} to be actionable`,
+    );
+    if (!point) throw new Error(`${this.description}: no action point`);
+    return point;
+  }
+
+  async click(options: ClickOptions = {}): Promise<void> {
+    const { x, y } = await this.actionPoint({ ...options, enabled: true });
+    if (options.trial) return;
+    await this.pageRef.withModifiers(options.modifiers, () =>
+      this.pageRef.mouse.click(x, y, {
+        ...(options.button === undefined ? {} : { button: options.button }),
+        ...(options.clickCount === undefined
+          ? {}
+          : { clickCount: options.clickCount }),
+        ...(options.delay === undefined ? {} : { delay: options.delay }),
+      }),
+    );
+  }
+  dblclick(options: ClickOptions = {}): Promise<void> {
+    return this.click({ ...options, clickCount: 2 });
+  }
+  tap(options: ClickOptions = {}): Promise<void> {
+    return this.click(options);
+  }
+  async hover(options: ClickOptions = {}): Promise<void> {
+    const { x, y } = await this.actionPoint(options);
+    if (options.trial) return;
+    await this.pageRef.withModifiers(options.modifiers, () =>
+      this.pageRef.mouse.move(x, y),
+    );
+  }
+  async focus(options?: TimeoutOptions): Promise<void> {
+    await this.evaluate((el: HTMLElement) => el.focus(), undefined, options);
+  }
+  async blur(options?: TimeoutOptions): Promise<void> {
+    await this.evaluate((el: HTMLElement) => el.blur(), undefined, options);
+  }
+  async scrollIntoViewIfNeeded(options: TimeoutOptions = {}): Promise<void> {
+    await this.withElement(
+      "(el) => el.scrollIntoViewIfNeeded?.(true)",
+      undefined,
+      options.timeout,
+    );
+  }
+  async fill(
+    value: string,
+    options: TimeoutOptions & { readonly force?: boolean } = {},
+  ): Promise<void> {
+    const mode = await this.withElement(FILL, value, options.timeout);
+    if (mode === "set") return;
+    if (value) await this.pageRef.keyboard.insertText(value);
+    else
+      await this.pageRef.driver.call(
+        "function () { document.execCommand('delete'); }",
+        [],
+      );
+  }
+  clear(options?: TimeoutOptions): Promise<void> {
+    return this.fill("", options);
+  }
+  async press(
+    key: string,
+    options: TimeoutOptions & { readonly delay?: number } = {},
+  ): Promise<void> {
+    await this.focus(options);
+    await this.pageRef.keyboard.press(key, options);
+  }
+  async pressSequentially(
+    value: string,
+    options: TimeoutOptions & { readonly delay?: number } = {},
+  ): Promise<void> {
+    await this.focus(options);
+    await this.pageRef.keyboard.type(value, options);
+  }
+  type(
+    value: string,
+    options?: TimeoutOptions & { readonly delay?: number },
+  ): Promise<void> {
+    return this.pressSequentially(value, options);
+  }
+  async setChecked(
+    checked: boolean,
+    options: ClickOptions = {},
+  ): Promise<void> {
+    if ((await this.isChecked()) === checked) return;
+    await this.click(options);
+    if ((await this.isChecked()) !== checked)
+      throw new Error(
+        `${this.description}: clicking did not change its checked state`,
+      );
+  }
+  check(options?: ClickOptions): Promise<void> {
+    return this.setChecked(true, options);
+  }
+  uncheck(options?: ClickOptions): Promise<void> {
+    return this.setChecked(false, options);
+  }
+  async selectOption(
+    values: string | OptionChoice | readonly (string | OptionChoice)[],
+    options: TimeoutOptions = {},
+  ): Promise<string[]> {
+    const list = (Array.isArray(values) ? values : [values]).map(
+      (value: string | OptionChoice): OptionChoice =>
+        typeof value === "string" ? { value, label: value } : value,
+    );
+    const picked = await this.withElement(SELECT_OPTION, list, options.timeout);
+    return Array.isArray(picked) ? picked.map(String) : [];
+  }
+  async selectText(options: TimeoutOptions = {}): Promise<void> {
+    await this.withElement(SELECT_TEXT, undefined, options.timeout);
+  }
+  async dispatchEvent(
+    type: string,
+    init: Readonly<Record<string, unknown>> = {},
+  ): Promise<void> {
+    await this.withElement(DISPATCH_EVENT, [type, init]);
+  }
+  async setInputFiles(files: FileInput): Promise<void> {
+    // As Playwright does: build the files in the page, assign them through
+    // a DataTransfer, then fire input and change.
+    await this.withElement(SET_INPUT_FILES, toFileWire(toFilePayloads(files)));
+  }
+  async screenshot(options: { readonly path?: string } = {}): Promise<Buffer> {
+    await this.scrollIntoViewIfNeeded();
+    const box = await this.boundingBox();
+    if (!box) throw new Error(`${this.description} is not visible`);
+    return this.pageRef.screenshot({ ...options, clip: box });
+  }
+  async highlight(): Promise<void> {}
+}
+
+/**
+ * Playwright's FrameLocator, for same-origin iframes: its locators resolve
+ * inside the frame's document.
+ */
+// eslint-disable-next-line no-restricted-syntax -- Playwright's FrameLocator is a class users chain
+export class FrameLocator {
+  private readonly root: Locator;
+  constructor(page: Page, steps: readonly Step[], description: string) {
+    this.root = new Locator(page, steps, description);
+  }
+  owner(): Locator {
+    return new Locator(
+      this.root.pageRef,
+      this.root.steps.slice(0, -1),
+      this.root.description,
+    );
+  }
+  locator(selector: string | Locator, options?: FilterOptions): Locator {
+    return this.root.locator(selector, options);
+  }
+  getByTestId(id: string | RegExp): Locator {
+    return this.root.getByTestId(id);
+  }
+  getByRole(role: string, options?: RoleOptions): Locator {
+    return this.root.getByRole(role, options);
+  }
+  getByText(text: string | RegExp, options?: TextOptions): Locator {
+    return this.root.getByText(text, options);
+  }
+  getByLabel(text: string | RegExp, options?: TextOptions): Locator {
+    return this.root.getByLabel(text, options);
+  }
+  frameLocator(selector: string): FrameLocator {
+    return this.root.frameLocator(selector);
+  }
+}

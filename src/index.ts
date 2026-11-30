@@ -1,0 +1,86 @@
+// statius's API: Playwright's test surface, the pieces to build your
+// own (a mode that keeps one page per file, a launcher), and
+// the installer. AxeBuilder is `statius/axe`'s alone, so that entry's
+// types own it and keep its default export.
+
+export {
+  type BrowserName,
+  browsersDirectory,
+  CHROMIUM_VERSION,
+  installedExecutable,
+  WEBKIT_REVISION,
+} from "./browsers.ts";
+export {
+  type Browser,
+  BrowserContext,
+  type CDPSession,
+  type ContextOptions,
+  createSession,
+  type Session,
+} from "./context.ts";
+export type {
+  ColorScheme,
+  Contrast,
+  ForcedColors,
+  ReducedMotion,
+} from "./driver.ts";
+export {
+  type Assertions,
+  type Expect,
+  expect,
+  type LocatorAssertions,
+  type PageAssertions,
+  type PollAssertions,
+  type ValueAssertions,
+} from "./expect.ts";
+export type { ClickInput, MouseButtonOptions } from "./input.ts";
+export { installBrowser, type InstallResult } from "./install.ts";
+export {
+  ACTION_TIMEOUT_MS,
+  type ClickOptions,
+  type ConsoleMessage,
+  DEFAULT_VIEWPORT,
+  type Dialog,
+  type FileChooser,
+  type FileInput,
+  type FilePayloadInput,
+  type FilterOptions,
+  FrameLocator,
+  Locator,
+  type Modifier,
+  type NavigateOptions,
+  type OptionChoice,
+  Page,
+  type PageEventMap,
+  type RoleOptions,
+  type ScreenshotOptions,
+  type TextOptions,
+  type TimeoutOptions,
+  type WaitState,
+} from "./page.ts";
+export {
+  type FetchedResponse,
+  type FulfillOptions,
+  type Route,
+  type RouteRequestView,
+} from "./route.ts";
+export {
+  type Condition,
+  createTest,
+  type Describe,
+  type FixtureDefinitions,
+  type FixtureFunction,
+  type FixtureOptions,
+  type Fixtures,
+  freshMode,
+  type Mode,
+  runBrowserName,
+  type TestBody,
+  type TestDetails,
+  type TestInfo,
+  type TestType,
+  type UseOptions,
+  type WorkerBody,
+  type WorkerFixtures,
+} from "./runner.ts";
+export { chromium, defineConfig, devices, test, webkit } from "./test.ts";

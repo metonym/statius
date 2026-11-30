@@ -1,0 +1,56 @@
+{
+  "name": "statius",
+  "version": "0.1.0",
+  "description": "Playwright's test API on bun test, with no dependencies.",
+  "license": "MIT",
+  "author": "Eric Liu (https://github.com/metonym)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/metonym/statius.git"
+  },
+  "homepage": "https://github.com/metonym/statius",
+  "bugs": "https://github.com/metonym/statius/issues",
+  "keywords": [
+    "test",
+    "e2e",
+    "browser",
+    "playwright",
+    "cdp",
+    "webkit",
+    "bun",
+    "zero-dependency"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./src/index.ts"
+    },
+    "./test": {
+      "types": "./test.d.ts",
+      "default": "./src/test.ts"
+    },
+    "./axe": {
+      "types": "./axe.d.ts",
+      "default": "./src/axe.ts"
+    },
+    "./preload": {
+      "default": "./src/preload.ts"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "statius": "src/cli.ts"
+  },
+  "peerDependencies": {
+    "axe-core": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "axe-core": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "bun": ">=1.4.6"
+  }
+}
