@@ -36,6 +36,7 @@ import {
   requireText,
   text,
 } from "./json.ts";
+import { createSequencer } from "./order.ts";
 import { createRpcChannel, type RpcChannel } from "./rpc.ts";
 
 type Send = (method: string, params?: JsonRecord) => Promise<JsonRecord>;
@@ -259,7 +260,7 @@ async function createPage(
     });
   }
 
-  const send = connection.session(sessionId, (method, params) => {
+  const direct = connection.session(sessionId, (method, params) => {
     const pending = waiters.get(method);
     if (pending) {
       waiters.delete(method);
@@ -269,6 +270,17 @@ async function createPage(
       listener(params);
     handleEvent(method, params);
   });
+
+  // compat: Playwright sends calls in the order the test makes them.
+  // Answers to the browser's own events (dialogs, paused requests) and the
+  // globalThis lookup a queued call waits on use `direct`, since holding
+  // them back behind that call could deadlock it.
+  const sequence = createSequencer();
+  const send: typeof direct = (method, params = {}) =>
+    sequence(
+      () => params,
+      (ready) => direct(method, ready),
+    );
 
   function handleEvent(method: string, params: JsonRecord): void {
     switch (method) {
@@ -367,13 +379,16 @@ async function createPage(
         : { kind: "continue" };
       switch (decision.kind) {
         case "continue":
-          await send("Fetch.continueRequest", { requestId });
+          await direct("Fetch.continueRequest", { requestId });
           return;
         case "abort":
-          await send("Fetch.failRequest", { requestId, errorReason: "Failed" });
+          await direct("Fetch.failRequest", {
+            requestId,
+            errorReason: "Failed",
+          });
           return;
         case "fulfill":
-          await send("Fetch.fulfillRequest", {
+          await direct("Fetch.fulfillRequest", {
             requestId,
             responseCode: decision.status,
             responseHeaders: Object.entries(decision.headers).map(
@@ -384,7 +399,9 @@ async function createPage(
           return;
       }
     } catch {
-      await send("Fetch.continueRequest", { requestId }).catch(() => undefined);
+      await direct("Fetch.continueRequest", { requestId }).catch(
+        () => undefined,
+      );
     }
   }
 
@@ -415,7 +432,7 @@ async function createPage(
   }
 
   function global(): Promise<string> {
-    globalObject ??= send("Runtime.evaluate", {
+    globalObject ??= direct("Runtime.evaluate", {
       expression: "globalThis",
     }).then((reply) =>
       requireText(record(reply, "result"), "objectId", "globalThis"),
@@ -427,14 +444,17 @@ async function createPage(
     functionSource: string,
     args: readonly unknown[],
   ): Promise<JsonRecord> {
-    return send("Runtime.callFunctionOn", {
-      functionDeclaration: functionSource,
-      objectId: await global(),
-      arguments: args.map((value) => (value === undefined ? {} : { value })),
-      awaitPromise: true,
-      returnByValue: true,
-      userGesture: true,
-    });
+    return sequence(
+      async () => ({
+        functionDeclaration: functionSource,
+        objectId: await global(),
+        arguments: args.map((value) => (value === undefined ? {} : { value })),
+        awaitPromise: true,
+        returnByValue: true,
+        userGesture: true,
+      }),
+      (params) => direct("Runtime.callFunctionOn", params),
+    );
   }
 
   const [, , tree] = await Promise.all([
@@ -653,7 +673,7 @@ async function createPage(
       else if (!handler && enabled) await send("Fetch.disable");
     },
     async answerDialog(accept, promptText) {
-      await send("Page.handleJavaScriptDialog", {
+      await direct("Page.handleJavaScriptDialog", {
         accept,
         ...(promptText === undefined ? {} : { promptText }),
       });
