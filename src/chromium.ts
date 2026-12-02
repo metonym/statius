@@ -3,6 +3,9 @@
 // a click's move, press and release go out without waiting for replies,
 // and a route or dialog can answer while an evaluation is in flight.
 
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
 import {
   chromiumArgs,
   forgetChromium,
@@ -15,6 +18,7 @@ import type {
   ContextDriver,
   DialogEvent,
   FilePayload,
+  KeptPage,
   KeyInput,
   MediaState,
   MouseInput,
@@ -117,18 +121,55 @@ export async function connectChromium(
     running = await launchChromium(args);
     connection = await connect(running);
   }
-  // The browser outlives this file, so the contexts it made must not.
+  // The browser outlives this file, so the contexts it made must not,
+  // except one it keeps for the worker's next file.
   const contexts = new Set<string>();
+  // In the worker's own profile, so only its next file finds it.
+  const keptFile = join(running.profile, "statius-kept.json");
+  const open = (id: string): ChromiumContext => {
+    contexts.add(id);
+    return createContext(connection, id, keptFile, () => contexts.delete(id));
+  };
   return {
     name: "chromium",
     // Chromium sets the locale per page, in `setLocale`.
-    async newContext() {
+    async newContext(options) {
       const reply = await connection.browser("Target.createBrowserContext", {
-        disposeOnDetach: true,
+        disposeOnDetach: options.keepable !== true,
       });
-      const id = requireText(reply, "browserContextId", "createBrowserContext");
-      contexts.add(id);
-      return createContext(connection, id, () => contexts.delete(id));
+      return open(
+        requireText(reply, "browserContextId", "createBrowserContext"),
+      );
+    },
+    async takeKept() {
+      if (!existsSync(keptFile)) return null;
+      const kept: unknown = JSON.parse(readFileSync(keptFile, "utf8"));
+      rmSync(keptFile, { force: true });
+      const browserContextId = isRecord(kept)
+        ? text(kept, "browserContextId")
+        : undefined;
+      const targetId = isRecord(kept) ? text(kept, "targetId") : undefined;
+      if (!browserContextId || !targetId) return null;
+      const targets = await connection.browser("Target.getTargets");
+      const alive = list(targets, "targetInfos").some(
+        (info) =>
+          isRecord(info) &&
+          text(info, "targetId") === targetId &&
+          text(info, "browserContextId") === browserContextId,
+      );
+      const context = open(browserContextId);
+      if (!alive) {
+        await context.dispose();
+        return null;
+      }
+      await Promise.all([
+        connection.browser("Storage.clearCookies", { browserContextId }),
+        context.clearPermissions(),
+      ]);
+      const page = await attachPage(connection, targetId);
+      context.track(page, targetId);
+      const taken: KeptPage = { context, page };
+      return taken;
     },
     async disconnect() {
       await Promise.all(
@@ -153,18 +194,40 @@ const PERMISSION_BY_NAME: ReadonlyMap<string, string> = new Map([
   ["notifications", "notifications"],
 ]);
 
+interface ChromiumContext extends ContextDriver {
+  track(page: PageDriver, targetId: string): void;
+}
+
 function createContext(
   connection: Connection,
   browserContextId: string,
-  onDispose: () => void,
-): ContextDriver {
-  const pages = new Set<PageDriver>();
+  keptFile: string,
+  release: () => void,
+): ChromiumContext {
+  const targets = new Map<PageDriver, string>();
+  const track = (page: PageDriver, targetId: string): void => {
+    targets.set(page, targetId);
+    page.on("detached", () => targets.delete(page));
+  };
   return {
+    track,
     async newPage() {
-      const page = await createPage(connection, browserContextId);
-      pages.add(page);
-      page.on("detached", () => pages.delete(page));
+      const target = await connection.browser("Target.createTarget", {
+        url: "about:blank",
+        browserContextId,
+      });
+      const targetId = requireText(target, "targetId", "createTarget");
+      const page = await attachPage(connection, targetId);
+      track(page, targetId);
       return page;
+    },
+    keep(page) {
+      const targetId = targets.get(page);
+      if (targetId === undefined)
+        return Promise.reject(new Error("keep: the page isn't this context's"));
+      writeFileSync(keptFile, JSON.stringify({ browserContextId, targetId }));
+      release();
+      return Promise.resolve();
     },
     async grantPermissions(permissions, origin) {
       await connection.browser("Browser.grantPermissions", {
@@ -179,7 +242,7 @@ function createContext(
         .catch(() => undefined);
     },
     async dispose() {
-      onDispose();
+      release();
       await connection
         .browser("Target.disposeBrowserContext", { browserContextId })
         .catch(() => undefined);
@@ -219,15 +282,10 @@ function isDialogType(value: string): value is DialogEvent["type"] {
   return DIALOG_TYPES.has(value);
 }
 
-async function createPage(
+async function attachPage(
   connection: Connection,
-  browserContextId: string,
+  targetId: string,
 ): Promise<PageDriver> {
-  const target = await connection.browser("Target.createTarget", {
-    url: "about:blank",
-    browserContextId,
-  });
-  const targetId = requireText(target, "targetId", "createTarget");
   const attached = await connection.browser("Target.attachToTarget", {
     targetId,
     flatten: true,
@@ -467,7 +525,12 @@ async function createPage(
     // A picker can't open headless; it becomes a `filechooser` event.
     send("Page.setInterceptFileChooserDialog", { enabled: true }),
   ]);
-  mainFrameId = text(record(record(tree, "frameTree"), "frame"), "id") ?? "";
+  const mainFrame = record(record(tree, "frameTree"), "frame");
+  mainFrameId = text(mainFrame, "id") ?? "";
+  // A kept page is still on the document an earlier file left it on.
+  currentUrl =
+    (text(mainFrame, "url") ?? currentUrl) +
+    (text(mainFrame, "urlFragment") ?? "");
 
   async function call(
     functionSource: string,

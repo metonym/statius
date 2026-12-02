@@ -49,6 +49,39 @@ statius speaks the protocol from the test process,
 keeps one Chromium per worker across files, and waits in the page:
 an assertion or an actionability check polls once per frame inside the
 browser and answers when it holds, instead of polling from outside.
+Chromium renders those frames as fast as it can, not at 60 Hz.
+
+## Host-page mode
+
+A component library's tests mostly load a page that mounts
+one component.
+Host-page mode loads one page that can mount any of them,
+and `page.goto` of a fixture remounts in place instead of loading:
+
+```ts
+// e2e/test.ts
+import { createTest, expect, hostMode } from "statius";
+
+export const test = createTest(
+  hostMode({
+    page: "/host.html",
+    // The fixture a URL mounts, or null to load it as a page.
+    fixture: (url) => {
+      const match = /^\/(\w+)\.html(\?.*)?$/.exec(url);
+      return match ? { name: match[1], search: match[2] ?? "" } : null;
+    },
+  }),
+);
+export { expect };
+```
+
+The host page sets `window.__host`
+to `{ mount(name, search, keep): Promise<void>, clear(): void }`.
+Between tests, statius unmounts the fixture, lets exit animations end,
+and resets the viewport, emulated media and permissions.
+On Chromium, a worker keeps its loaded host page for its next file,
+with cookies, storage and permissions cleared,
+so only a worker's first file loads it.
 
 ## Exit codes
 

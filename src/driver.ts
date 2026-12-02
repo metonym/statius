@@ -213,12 +213,33 @@ export interface ContextDriver {
   clearPermissions(): Promise<void>;
   /** Closes the context's pages and drops its storage. */
   dispose(): Promise<void>;
+  /**
+   * Leaves the context and `page` open for the worker's next file, which
+   * takes them with `BrowserDriver.takeKept`. Chromium, in a context made
+   * `keepable`, only.
+   */
+  keep?(page: PageDriver): Promise<void>;
+}
+
+/** A context and page an earlier file in the worker kept. */
+export interface KeptPage {
+  readonly context: ContextDriver;
+  readonly page: PageDriver;
 }
 
 export interface BrowserDriver {
   readonly name: "chromium" | "webkit";
   /** A context; WebKit reads `locale` only when a context starts. */
-  newContext(options: { readonly locale?: string }): Promise<ContextDriver>;
+  newContext(options: {
+    readonly locale?: string;
+    /** It may outlive this file's connection, through `keep`. */
+    readonly keepable?: boolean;
+  }): Promise<ContextDriver>;
+  /**
+   * The context and page an earlier file in this worker kept, with its
+   * cookies and permissions cleared; null when there's none.
+   */
+  takeKept?(): Promise<KeptPage | null>;
   /** Disconnects; the browser may outlive it for the worker's next file. */
   disconnect(): Promise<void>;
 }

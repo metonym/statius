@@ -7,7 +7,12 @@ import { join } from "node:path";
 
 import type { BrowserName } from "./browsers.ts";
 import { connectChromium } from "./chromium.ts";
-import type { BrowserDriver, CDPSession, ContextDriver } from "./driver.ts";
+import type {
+  BrowserDriver,
+  CDPSession,
+  ContextDriver,
+  PageDriver,
+} from "./driver.ts";
 import type * as PageEngineModule from "./page-engine.ts";
 import {
   DEFAULT_VIEWPORT,
@@ -34,6 +39,11 @@ export interface ContextOptions extends MediaOptions {
   readonly launchOptions?: { readonly ignoreDefaultArgs?: readonly string[] };
   /** False stops the page's own scripts, for server-rendered markup. */
   readonly javaScriptEnabled?: boolean;
+  /**
+   * statius: the context can be kept for the worker's next file with
+   * `keep`, on Chromium.
+   */
+  readonly keepable?: boolean;
 }
 
 export interface Session {
@@ -132,17 +142,55 @@ export class BrowserContext implements PageContext {
     this.driver ??= this.session
       .driver(this.options.launchOptions?.ignoreDefaultArgs ?? [])
       .then((browser) =>
-        browser.newContext(
-          this.options.locale === undefined
+        browser.newContext({
+          ...(this.options.locale === undefined
             ? {}
-            : { locale: this.options.locale },
-        ),
+            : { locale: this.options.locale }),
+          keepable: this.options.keepable === true,
+        }),
       );
     return this.driver;
   }
 
   async newPage(): Promise<Page> {
-    const driver = await (await this.contextDriver()).newPage();
+    return this.wrap(await (await this.contextDriver()).newPage());
+  }
+
+  /**
+   * statius: the page an earlier file in the worker kept with `keep`,
+   * as this context's first page, with its cookies and permissions
+   * cleared; null when there's none, on WebKit, or once this context
+   * has started.
+   */
+  async takeKept(): Promise<Page | null> {
+    if (this.driver) return null;
+    const browser = await this.session.driver(
+      this.options.launchOptions?.ignoreDefaultArgs ?? [],
+    );
+    const kept = (await browser.takeKept?.()) ?? null;
+    if (!kept) return null;
+    this.driver = Promise.resolve(kept.context);
+    return this.wrap(kept.page);
+  }
+
+  /**
+   * statius: leaves `page` and this context open for the worker's next
+   * file instead of closing them; closes them where it can't keep them.
+   */
+  async keep(page: Page): Promise<void> {
+    const driver = this.driver ? await this.driver : null;
+    if (!driver?.keep || !this.openPages.includes(page)) {
+      await this.close();
+      return;
+    }
+    for (const listener of this.closeListeners.splice(0)) listener();
+    const others = this.openPages.splice(0).filter((p) => p !== page);
+    await Promise.all(others.map((other) => other.close()));
+    this.driver = null;
+    await driver.keep(page.driver);
+  }
+
+  private async wrap(driver: PageDriver): Promise<Page> {
     const page = new Page(
       driver,
       {

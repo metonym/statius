@@ -33,6 +33,12 @@ export {
   type PollAssertions,
   type ValueAssertions,
 } from "./expect.ts";
+export {
+  type HostFixture,
+  hostMode,
+  type HostOptions,
+  type HostPage,
+} from "./host.ts";
 export type { ClickInput, MouseButtonOptions } from "./input.ts";
 export { installBrowser, type InstallResult } from "./install.ts";
 export {

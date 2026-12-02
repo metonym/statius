@@ -1,0 +1,178 @@
+// Host-page mode: one page per file on a host page that mounts a
+// fixture in place, where `goto` of a fixture remounts instead of
+// loading a page. On Chromium the worker keeps the loaded host page for
+// its next file, so a file starts on a warm page.
+
+import { BrowserContext, type Session } from "./context.ts";
+import { DEFAULT_VIEWPORT, type NavigateOptions, type Page } from "./page.ts";
+import type { Mode, UseOptions } from "./runner.ts";
+
+/** What a host page exposes as `window.__host`. */
+export interface HostPage {
+  /**
+   * Mounts fixture `name` with `search` as its query string, replacing
+   * the last; `keep` remounts it after a `reload`.
+   */
+  mount(name: string, search: string, keep: boolean): Promise<void>;
+  /** Unmounts the fixture. */
+  clear(): void;
+}
+
+/** A fixture a `goto` URL names. */
+export interface HostFixture {
+  readonly name: string;
+  /** Its query string, `?a=1`, or "". */
+  readonly search?: string;
+}
+
+export interface HostOptions {
+  /** The host page's path under the base URL, as `/host.html`. */
+  readonly page: string;
+  /** The fixture `goto(url)` mounts, or null to load `url` as a page. */
+  fixture(url: string): HostFixture | null;
+}
+
+// Page-side calls are source strings: `window.__host` is the page's,
+// and statius doesn't add it to the user's global types.
+const SETTLE = `(async () => {
+  const host = window.__host;
+  host?.clear();
+  const finite = document.getAnimations().filter((a) => {
+    const end = a.effect?.getComputedTiming().endTime;
+    return typeof end === "number" && Number.isFinite(end);
+  });
+  await Promise.race([
+    Promise.all(finite.map((a) => a.finished.catch(() => undefined))),
+    new Promise((resolve) => setTimeout(resolve, 1000)),
+  ]);
+  return host !== undefined;
+})()`;
+
+/**
+ * A mode for `createTest` that runs a file's tests on one host page.
+ * Between tests it unmounts the fixture, lets exit animations end,
+ * releases keys, and resets the viewport, media and permissions.
+ */
+export function hostMode(options: HostOptions): Mode {
+  let context: BrowserContext | undefined;
+  let page: Page | undefined;
+  let onHost = false;
+  let mounted: Required<HostFixture> | null = null;
+
+  async function open(use: UseOptions, session: Session): Promise<Page> {
+    // `launchOptions` picks the browser, as a Playwright worker option does.
+    context = new BrowserContext(session, {
+      ...(use.launchOptions ? { launchOptions: use.launchOptions } : {}),
+      keepable: true,
+    });
+    const kept = await context.takeKept();
+    const p = kept ?? (await context.newPage());
+    onHost = kept !== null && isHost(p.url());
+    if (kept && !onHost) await p.navigate("about:blank");
+    // Storage is the context's, so an earlier file's would carry over.
+    if (onHost)
+      await p.evaluate(() => {
+        localStorage.clear();
+        sessionStorage.clear();
+        scrollTo(0, 0);
+      });
+    const remount = (fixture: Required<HostFixture>, keep: boolean) =>
+      p.evaluate<void>(
+        `window.__host.mount(${JSON.stringify(fixture.name)}, ${JSON.stringify(fixture.search)}, ${String(keep)})`,
+      );
+    const reload = p.reload.bind(p);
+    p.reload = async (reloadOptions) => {
+      if (!onHost || !mounted) return reload(reloadOptions);
+      await remount(mounted, true);
+      return null;
+    };
+    p.goto = async (url: string, gotoOptions?: NavigateOptions) => {
+      const fixture = options.fixture(url);
+      if (!fixture) {
+        onHost = false;
+        mounted = null;
+        return p.navigate(url, gotoOptions);
+      }
+      if (!onHost) {
+        await p.navigate(options.page);
+        await p.waitForFunction("window.__host !== undefined");
+        onHost = true;
+      }
+      mounted = { name: fixture.name, search: fixture.search ?? "" };
+      await remount(mounted, false);
+      // A navigation waits for load, fonts included; a remount doesn't.
+      // A font that lands mid-test rewraps text and moves the layout. Then
+      // two frames, so the fixture's resize observers have measured it and
+      // their updates rendered, as a loaded page's have by its first test.
+      await p.evaluate(() =>
+        document.fonts.ready.then(
+          () =>
+            new Promise<void>((resolve) => {
+              requestAnimationFrame(() => {
+                requestAnimationFrame(() => resolve());
+              });
+            }),
+        ),
+      );
+      return null;
+    };
+    return p;
+  }
+
+  function isHost(url: string): boolean {
+    try {
+      return new URL(url).pathname === options.page;
+    } catch {
+      return false;
+    }
+  }
+
+  return {
+    async dispose() {
+      const keep = onHost && page !== undefined;
+      if (context && page && keep) await context.keep(page);
+      else await context?.close();
+      context = undefined;
+      page = undefined;
+      onHost = false;
+      mounted = null;
+    },
+    async setup(use, session) {
+      page ??= await open(use, session);
+      if (!context) throw new Error("hostMode: the file's context closed");
+      const viewport = use.viewport ?? DEFAULT_VIEWPORT;
+      const current = page.viewportSize();
+      if (
+        current.width !== viewport.width ||
+        current.height !== viewport.height
+      )
+        await page.setViewportSize(viewport);
+      // Park the pointer where no fixture renders.
+      await page.mouse.move(viewport.width - 1, viewport.height - 1);
+      return { page, context };
+    },
+    async teardown(p) {
+      p.removeAllListeners();
+      await p.unrouteAll();
+      // Unmount, then let exit animations end: a portalled tooltip leaves
+      // the page only after its fade, and the next test would find it.
+      const hosted = await p.evaluate<boolean>(SETTLE);
+      // A key a test left down would stay down for the next.
+      if (hosted) await p.keyboard.press("Shift");
+      const size = p.viewportSize();
+      if (
+        size.width !== DEFAULT_VIEWPORT.width ||
+        size.height !== DEFAULT_VIEWPORT.height
+      )
+        await p.setViewportSize(DEFAULT_VIEWPORT);
+      await p.emulateMedia({
+        media: null,
+        colorScheme: null,
+        reducedMotion: null,
+        forcedColors: null,
+        contrast: null,
+      });
+      await context?.clearPermissions();
+    },
+  };
+}
