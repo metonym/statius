@@ -217,7 +217,9 @@ async function runTests(args: readonly string[]): Promise<number> {
     if (typeof started === "number") return started;
     server = started;
   }
-  if ((await waitForBackgroundInstall()) !== 0) {
+  const installed = await waitForBackgroundInstall();
+  process.stderr.write(installed.output);
+  if (installed.code !== 0) {
     server?.kill();
     return 1;
   }

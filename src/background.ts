@@ -35,8 +35,9 @@ function files(): Files {
 }
 
 // nohup, so the install outlives this process; the shell writes its exit
-// code when it ends, so a crash reads as a failure, not a hang.
-const DETACH = `nohup "$0" -c 'echo $$ > "$1"; log="$2"; status="$3"; shift 3; "$@" > "$log" 2>&1; echo $? > "$status.tmp" && mv "$status.tmp" "$status"' "$0" "$@" > /dev/null 2>&1 &`;
+// code when it ends, so a crash reads as a failure, not a hang. The pid
+// file holds the install's own pid, so a wait that gives up can stop it.
+const DETACH = `nohup "$0" -c 'pidfile="$1"; log="$2"; status="$3"; shift 3; "$@" > "$log" 2>&1 & echo $! > "$pidfile"; wait $!; echo $? > "$status.tmp" && mv "$status.tmp" "$status"' "$0" "$@" > /dev/null 2>&1 &`;
 
 export function startBackgroundInstall(
   cli: string,
@@ -75,26 +76,58 @@ function alive(pidFile: string): boolean {
   }
 }
 
-// invariant: 0 when no install was started, so a plain run never waits.
-export async function waitForBackgroundInstall(): Promise<number> {
+function readPid(pidFile: string): number | null {
+  if (!existsSync(pidFile)) return null;
+  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+// Children first, so apt stops too rather than outliving the wait; sudo
+// passes the signal on to it.
+function stop(pidFile: string): void {
+  const pid = readPid(pidFile);
+  if (pid === null) return;
+  Bun.spawnSync(["pkill", "-TERM", "-P", String(pid)], {
+    stdio: ["ignore", "ignore", "ignore"],
+  });
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    // It ended on its own.
+  }
+}
+
+function duration(ms: number): string {
+  return ms >= 60_000 ? `${ms / 60_000} min` : `${ms / 1000} s`;
+}
+
+// invariant: code 0 and no output when no install was started, so a
+// plain run never waits.
+export async function waitForBackgroundInstall(
+  timeoutMs: number = WAIT_TIMEOUT_MS,
+): Promise<{ readonly code: number; readonly output: string }> {
   const f = files();
-  if (!existsSync(f.started)) return 0;
-  const deadline = nowMs() + WAIT_TIMEOUT_MS;
+  if (!existsSync(f.started)) return { code: 0, output: "" };
+  const deadline = nowMs() + timeoutMs;
   // A pid file whose process is gone without a status was killed.
   while (!existsSync(f.status) && alive(f.pid) && nowMs() < deadline)
     await Bun.sleep(200);
-  const code = existsSync(f.status)
-    ? Number(readFileSync(f.status, "utf8").trim())
-    : 1;
+  const finished = existsSync(f.status);
+  const timedOut = !finished && alive(f.pid);
+  if (timedOut) stop(f.pid);
+  const code = finished ? Number(readFileSync(f.status, "utf8").trim()) : 1;
   const log = existsSync(f.log) ? readFileSync(f.log, "utf8") : "";
   for (const path of [f.started, f.pid, f.status, f.log])
     rmSync(path, { force: true });
-  if (code !== 0) {
-    process.stderr.write(
-      `${log}statius: the background install failed (exit ${code})\n`,
-    );
-    return 1;
-  }
-  process.stderr.write(log);
-  return 0;
+  if (timedOut)
+    return {
+      code: 1,
+      output: `${log}statius: the background install didn't finish within ${duration(timeoutMs)}; stopped it\n`,
+    };
+  if (code !== 0)
+    return {
+      code: 1,
+      output: `${log}statius: the background install failed (exit ${code})\n`,
+    };
+  return { code: 0, output: log };
 }
