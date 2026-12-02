@@ -285,3 +285,24 @@ export const WEBKIT_APT_PACKAGES: Readonly<Record<string, readonly string[]>> =
       "libxslt1.1",
     ],
   };
+
+// The commands --with-deps runs, through sudo unless already root. The
+// index is refreshed first, as Playwright's install-deps does: a runner
+// image's index can name package versions its mirror has dropped.
+export function aptCommands(
+  packages: readonly string[],
+  root: boolean,
+): string[][] {
+  const sudo = root ? [] : ["sudo"];
+  return [
+    [...sudo, "apt-get", "update"],
+    [
+      ...sudo,
+      "apt-get",
+      "install",
+      "-y",
+      "--no-install-recommends",
+      ...packages,
+    ],
+  ];
+}

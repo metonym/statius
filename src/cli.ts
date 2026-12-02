@@ -7,7 +7,7 @@ import { parseArgs } from "node:util";
 import { type BrowserName, webkitOs } from "./browsers.ts";
 import { hostPlatform, nowMs, processEnv } from "./env.ts";
 import { installBrowser } from "./install.ts";
-import { WEBKIT_APT_PACKAGES } from "./linux-deps.ts";
+import { aptCommands, WEBKIT_APT_PACKAGES } from "./linux-deps.ts";
 
 const USAGE = `statius: Playwright's test API on bun test, over CDP and WebKit's pipe
 
@@ -64,19 +64,12 @@ async function install(args: readonly string[]): Promise<number> {
         process.stderr.write(`statius: no package list for ${os}\n`);
         return 1;
       }
-      const sudo = process.getuid?.() === 0 ? [] : ["sudo"];
-      const apt = Bun.spawnSync(
-        [
-          ...sudo,
-          "apt-get",
-          "install",
-          "-y",
-          "--no-install-recommends",
-          ...packages,
-        ],
-        { stdio: ["ignore", "inherit", "inherit"] },
-      );
-      if (apt.exitCode !== 0) return 1;
+      for (const command of aptCommands(packages, process.getuid?.() === 0)) {
+        const apt = Bun.spawnSync(command, {
+          stdio: ["ignore", "inherit", "inherit"],
+        });
+        if (apt.exitCode !== 0) return 1;
+      }
     }
     const start = nowMs();
     try {
