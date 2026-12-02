@@ -320,6 +320,16 @@ export function aptPlan(
     "--no-install-recommends",
   ];
   const archives = ["-o", `Dir::Cache::archives=${cache}`];
+  // apt's default waits on a stalled connection with no end; a CI
+  // mirror connection that stalls is dropped and retried instead.
+  const network = [
+    "-o",
+    "Acquire::http::Timeout=30",
+    "-o",
+    "Acquire::https::Timeout=30",
+    "-o",
+    "Acquire::Retries=3",
+  ];
   return {
     cached:
       debs.length === 0
@@ -336,12 +346,13 @@ export function aptPlan(
     fresh: [
       [...sudo, "mkdir", "-p", join(cache, "partial")],
       [...sudo, "find", cache, "-name", "*.deb", "-delete"],
-      [...sudo, "apt-get", "update"],
+      [...sudo, "apt-get", ...network, "update"],
       [
         ...install,
         ...archives,
         "-o",
         "APT::Keep-Downloaded-Packages=true",
+        ...network,
         ...packages,
       ],
       ...giveBack,
