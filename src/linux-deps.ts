@@ -1,6 +1,8 @@
 // The apt packages WebKit's Linux build loads, per distribution, as
 // Playwright's install-deps lists them for the same builds.
 
+import { join } from "node:path";
+
 export const WEBKIT_APT_PACKAGES: Readonly<Record<string, readonly string[]>> =
   {
     "ubuntu-24.04": [
@@ -286,23 +288,63 @@ export const WEBKIT_APT_PACKAGES: Readonly<Record<string, readonly string[]>> =
     ],
   };
 
-// The commands --with-deps runs, through sudo unless already root. The
-// index is refreshed first, as Playwright's install-deps does: a runner
-// image's index can name package versions its mirror has dropped.
-export function aptCommands(
+/** The commands `--with-deps` runs, in order, each until one fails. */
+interface AptPlan {
+  /** From the cached packages, with no mirror; null with none cached. */
+  readonly cached: string[][] | null;
+  /** From the mirror, keeping what it downloads in the cache. */
+  readonly fresh: string[][];
+}
+
+// Through sudo unless already root. A CI cache that restores the browsers
+// restores `cache` with them, so a run installs from it and skips the apt
+// mirror, whose speed varied from seconds to minutes. A cache that no
+// longer fits the machine falls back to the mirror. The mirror's index is
+// refreshed first, as Playwright's install-deps does: a runner image's
+// index can name package versions the mirror has dropped.
+export function aptPlan(
   packages: readonly string[],
-  root: boolean,
-): string[][] {
-  const sudo = root ? [] : ["sudo"];
-  return [
-    [...sudo, "apt-get", "update"],
-    [
-      ...sudo,
-      "apt-get",
-      "install",
-      "-y",
-      "--no-install-recommends",
-      ...packages,
-    ],
+  user: string | null,
+  cache: string,
+  debs: readonly string[],
+): AptPlan {
+  const sudo = user === null ? [] : ["sudo"];
+  // apt leaves its lock and partial/ root's, which a CI cache step,
+  // running as `user`, can't read, so it would save nothing.
+  const giveBack = user === null ? [] : [[...sudo, "chown", "-R", user, cache]];
+  const install = [
+    ...sudo,
+    "apt-get",
+    "install",
+    "-y",
+    "--no-install-recommends",
   ];
+  const archives = ["-o", `Dir::Cache::archives=${cache}`];
+  return {
+    cached:
+      debs.length === 0
+        ? null
+        : [
+            [
+              ...install,
+              "--no-download",
+              ...archives,
+              ...[...debs].sort().map((deb) => join(cache, deb)),
+            ],
+            ...giveBack,
+          ],
+    fresh: [
+      [...sudo, "mkdir", "-p", join(cache, "partial")],
+      [...sudo, "find", cache, "-name", "*.deb", "-delete"],
+      [...sudo, "apt-get", "update"],
+      [
+        ...install,
+        ...archives,
+        "-o",
+        "APT::Keep-Downloaded-Packages=true",
+        ...packages,
+      ],
+      ...giveBack,
+    ],
+  };
 }

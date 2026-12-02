@@ -29,7 +29,9 @@ and passes it every argument it doesn't own, so `-t`, `--retry`,
 | `--motion fast\|real`        | `fast` plays animations and transitions at 100x; `real` by default      |
 
 On Linux, `statius install webkit --with-deps` also installs WebKit's
-apt packages.
+apt packages, and keeps them beside the browsers:
+a CI cache of the browsers folder (`~/.cache/statius`) restores them,
+and the next install takes them from there instead of the apt mirror.
 In CI, `--background` returns at once and `statius test` waits for the
 install, so it overlaps the rest of the job's setup:
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // statius's command line: install browsers, and run tests on them.
 
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -8,10 +9,10 @@ import {
   startBackgroundInstall,
   waitForBackgroundInstall,
 } from "./background.ts";
-import { type BrowserName, webkitOs } from "./browsers.ts";
+import { type BrowserName, browsersDirectory, webkitOs } from "./browsers.ts";
 import { hostPlatform, nowMs, processEnv } from "./env.ts";
 import { installBrowser } from "./install.ts";
-import { aptCommands, WEBKIT_APT_PACKAGES } from "./linux-deps.ts";
+import { aptPlan, WEBKIT_APT_PACKAGES } from "./linux-deps.ts";
 
 const USAGE = `statius: Playwright's test API on bun test, over CDP and WebKit's pipe
 
@@ -40,6 +41,15 @@ Exit: 0 done, 1 tests or an install failed, 2 called wrong.`;
 
 const isBrowserName = (value: string): value is BrowserName =>
   value === "chromium" || value === "webkit";
+
+// Stops at the first failure, so a cached install that fails falls back.
+function runAll(commands: readonly string[][]): boolean {
+  return commands.every(
+    (command) =>
+      Bun.spawnSync(command, { stdio: ["ignore", "inherit", "inherit"] })
+        .exitCode === 0,
+  );
+}
 
 function usageError(message: string): number {
   process.stderr.write(`statius: ${message}\nRun statius --help.\n`);
@@ -85,12 +95,20 @@ async function install(args: readonly string[]): Promise<number> {
         process.stderr.write(`statius: no package list for ${os}\n`);
         return 1;
       }
-      for (const command of aptCommands(packages, process.getuid?.() === 0)) {
-        const apt = Bun.spawnSync(command, {
-          stdio: ["ignore", "inherit", "inherit"],
-        });
-        if (apt.exitCode !== 0) return 1;
+      const cache = join(browsersDirectory(), "apt", os);
+      const debs = existsSync(cache)
+        ? readdirSync(cache).filter((file) => file.endsWith(".deb"))
+        : [];
+      const uid = process.getuid?.() ?? 0;
+      const user = uid === 0 ? null : `${uid}:${process.getgid?.() ?? uid}`;
+      const plan = aptPlan(packages, user, cache, debs);
+      if (plan.cached) {
+        process.stdout.write(
+          `webkit: installing ${debs.length} cached packages\n`,
+        );
       }
+      if (!(plan.cached && runAll(plan.cached)) && !runAll(plan.fresh))
+        return 1;
     }
     const start = nowMs();
     try {
