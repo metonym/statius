@@ -113,6 +113,7 @@ interface PageEngine {
   resolveOne: (steps: Step[], describe: string) => Element | null;
   runClock: (ms: number) => Promise<void>;
   setClockTime: (time: number) => void;
+  setMotionRate: (rate: number) => void;
 }
 
 type Scope = Element | Document;
@@ -1386,6 +1387,51 @@ interface ClockState {
   nextId: number;
 }
 
+// Fast motion: animations and transitions play at `rate`, CSS ones from
+// when they're created or start, and Web Animations from `animate`, so a
+// test waits a fraction of the motion it doesn't measure. Timers keep
+// real time: a debounce still orders events as it would.
+function createMotion(): Pick<PageEngine, "setMotionRate"> {
+  let rate = 1;
+  const sped = new WeakSet<Animation>();
+  const speed = (animation: Animation): void => {
+    if (sped.has(animation)) return;
+    sped.add(animation);
+    animation.playbackRate = rate;
+  };
+  const speedAll = (): void => {
+    if (rate !== 1)
+      for (const animation of document.getAnimations()) speed(animation);
+  };
+  const proto = Element.prototype;
+  const animate: unknown = Reflect.get(proto, "animate");
+  if (typeof animate !== "function") return { setMotionRate: () => undefined };
+  // eslint-disable-next-line no-extend-native -- fast motion must see every Web Animation as it's made, Svelte's transitions among them
+  proto.animate = function (
+    this: Element,
+    ...args: Parameters<Element["animate"]>
+  ): Animation {
+    const made: unknown = Reflect.apply(animate, this, args);
+    if (!(made instanceof Animation))
+      throw new TypeError("animate made no Animation");
+    if (rate !== 1) speed(made);
+    return made;
+  };
+  for (const type of ["transitionrun", "animationstart"])
+    document.addEventListener(type, speedAll, true);
+  return {
+    setMotionRate(next) {
+      rate = next;
+      for (const animation of document.getAnimations()) {
+        if (next === 1 && !sped.has(animation)) continue;
+        sped.delete(animation);
+        if (next !== 1) speed(animation);
+        else animation.playbackRate = 1;
+      }
+    },
+  };
+}
+
 type Clock = Pick<PageEngine, "installClock" | "runClock" | "setClockTime">;
 
 function fakeTimers(c: ClockState): void {
@@ -1529,6 +1575,7 @@ export function installPageEngine(): void {
   if (Reflect.get(window, "__statius")) return;
   const pacer = createFramePacer();
   const clock = createClock();
+  const motion = createMotion();
   const engine: PageEngine = {
     actionPoint: (steps, describe, opts) =>
       actionPoint(pacer, steps, describe, opts),
@@ -1566,6 +1613,7 @@ export function installPageEngine(): void {
     resolveOne,
     runClock: clock.runClock,
     setClockTime: clock.setClockTime,
+    setMotionRate: motion.setMotionRate,
   };
   Reflect.set(window, "__statius", engine);
 }

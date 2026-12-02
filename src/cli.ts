@@ -14,7 +14,8 @@ const USAGE = `statius: Playwright's test API on bun test, over CDP and WebKit's
 Usage:
   statius install [chromium] [webkit] [--with-deps]
   statius test [--browser chromium|webkit] [--base-url <url>]
-                  [--serve <command>] [--workers <n>] [bun test arguments]
+                  [--serve <command>] [--workers <n>] [--motion fast|real]
+                  [bun test arguments]
 
 install     download browser builds into the cache (STATIUS_BROWSERS
             overrides where); with no names, Chromium. --with-deps also
@@ -26,6 +27,8 @@ test        run bun test with statius preloaded, so files importing
   --serve     a command that serves --base-url; started unless the URL
               already answers, stopped after the run
   --workers   files run at once (default 1); one browser per worker
+  --motion    fast plays animations and transitions at 100x; a file's
+              test.use({ motion: "real" }) opts out (default real)
   Every other argument goes to bun test: files, -t, --retry, --shard.
 
 Exit: 0 done, 1 tests or an install failed, 2 called wrong.`;
@@ -133,6 +136,7 @@ const OWN_OPTIONS = {
   "base-url": { type: "string" },
   serve: { type: "string" },
   workers: { type: "string" },
+  motion: { type: "string" },
 } as const;
 
 async function runTests(args: readonly string[]): Promise<number> {
@@ -163,6 +167,9 @@ async function runTests(args: readonly string[]): Promise<number> {
   );
   if (!Number.isInteger(workers) || workers < 1)
     return usageError("--workers needs a whole number of at least 1");
+  const motion = typeof values.motion === "string" ? values.motion : "real";
+  if (motion !== "fast" && motion !== "real")
+    return usageError(`--motion: ${JSON.stringify(motion)} isn't fast or real`);
   const baseUrl =
     typeof values["base-url"] === "string"
       ? values["base-url"]
@@ -192,6 +199,7 @@ async function runTests(args: readonly string[]): Promise<number> {
         STATIUS_BROWSER: browser,
         STATIUS_BASE_URL: baseUrl,
         STATIUS_WORKERS: String(workers),
+        STATIUS_MOTION: motion,
       },
     },
   );

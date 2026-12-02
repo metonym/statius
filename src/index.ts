@@ -54,6 +54,7 @@ export {
   FrameLocator,
   Locator,
   type Modifier,
+  type Motion,
   type NavigateOptions,
   type OptionChoice,
   Page,

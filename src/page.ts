@@ -44,6 +44,10 @@ const ENGINE_CALL =
 // global scope, statements included.
 const EVAL_SOURCE = "function (source) { return (0, eval)(source); }";
 
+/** How fast a page plays its animations and transitions. */
+export type Motion = "fast" | "real";
+const FAST_MOTION_RATE = 100;
+
 export type WaitState = "attached" | "detached" | "visible" | "hidden";
 export type Modifier = "Shift" | "Control" | "Alt" | "Meta" | "ControlOrMeta";
 
@@ -281,6 +285,7 @@ export class Page {
   }[] = [];
   private closed = false;
   private scriptsEnabled = true;
+  private motionRate = 1;
 
   /** Replaced by a host page that remounts instead of navigating. */
   goto: (url: string, options?: NavigateOptions) => Promise<null> = (
@@ -499,6 +504,21 @@ export class Page {
     );
     if (has !== true)
       await this.driver.call(EVAL_SOURCE, [await this.owner.engineSource]);
+    // A new document's engine, from the init script or just now, starts
+    // at real speed.
+    if (this.motionRate !== 1)
+      await this.engine("setMotionRate", this.motionRate);
+  }
+
+  /**
+   * statius: "fast" plays the page's animations and transitions at 100x,
+   * here and in the documents it loads later; "real", the default, at
+   * their own speed.
+   */
+  async setMotion(motion: Motion): Promise<void> {
+    this.motionRate = motion === "fast" ? FAST_MOTION_RATE : 1;
+    await this.install();
+    await this.engine("setMotionRate", this.motionRate);
   }
 
   async navigate(url: string, options: NavigateOptions = {}): Promise<null> {
