@@ -29,16 +29,12 @@ import { DEFAULT_VIEWPORT, type Motion, type Page } from "./page.ts";
 import { errorText } from "./poll.ts";
 import { takeSoftErrors } from "./soft-errors.ts";
 
-function defaultMotion(): Motion {
-  return processEnv().STATIUS_MOTION === "fast" ? "fast" : "real";
-}
-
 /** What `test.use` sets: context options, and option fixtures by name. */
 export type UseOptions = ContextOptions & {
   readonly permissions?: readonly string[];
   /**
-   * statius: "fast" plays animations and transitions at 100x; the
-   * default is `statius test --motion`'s, else "real".
+   * statius: "fast" plays animations and transitions at 100x, for a file
+   * that doesn't measure them; "real" by default.
    */
   readonly motion?: Motion;
   readonly [option: string]: unknown;
@@ -445,7 +441,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       const info = makeInfo([...chain.flatMap((s) => s.titles), title]);
       const { page, context } = await mode.setup(use, session);
       // Every test, since a kept page may come from a file that differed.
-      await page.setMotion(use.motion ?? defaultMotion());
+      await page.setMotion(use.motion ?? "real");
       const record: Record<string, unknown> = {
         ...workerFixtures,
         page,

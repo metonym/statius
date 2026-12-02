@@ -26,7 +26,6 @@ and passes it every argument it doesn't own, so `-t`, `--retry`,
 | `--base-url <url>`           | what `page.goto("/x")` resolves against                                 |
 | `--serve <command>`          | starts a server unless `--base-url` already answers, and stops it after |
 | `--workers <n>`              | files at once, one browser each; 1 by default                           |
-| `--motion fast\|real`        | `fast` plays animations and transitions at 100x; `real` by default      |
 
 On Linux, `statius install webkit --with-deps` also installs WebKit's
 apt packages, and keeps them beside the browsers:
@@ -96,16 +95,20 @@ so only a worker's first file loads it.
 
 ## Fast motion
 
-`statius test --motion fast` plays every animation
-and transition at 100x: CSS animations and transitions,
-and Web Animations from `element.animate`, on Chromium and WebKit.
-A test waits on motion it doesn't measure for a hundredth of its length.
+A file can play its animations and transitions at 100x:
+CSS animations and transitions, and Web Animations from
+`element.animate`, on Chromium and WebKit.
 Timers keep real time, so a debounce still orders events as it would.
-A file that measures motion opts out:
 
 ```ts
-test.use({ motion: "real" });
+test.use({ motion: "fast" });
 ```
+
+Turn it on in files whose tests wait on motion they don't measure.
+It's per file, not per run: a test that reads an animation,
+a class that lasts only while one runs,
+or focus that moves when one ends would fail at 100x,
+and a run-wide default finds those tests only when they flake.
 
 ## Exit codes
 
