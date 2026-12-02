@@ -69,9 +69,17 @@ export function webkitOs(platform: HostPlatform): string {
     if (major >= 26) return "mac-26";
     return major >= 15 ? "mac-15" : "mac-14";
   }
-  const osRelease = existsSync("/etc/os-release")
-    ? readFileSync("/etc/os-release", "utf8")
-    : "";
+  return linuxWebkitOs(
+    existsSync("/etc/os-release")
+      ? readFileSync("/etc/os-release", "utf8")
+      : "",
+  );
+}
+
+// The Linux WebKit build for an /etc/os-release: Debian 12 or 13,
+// Ubuntu 22.04 or 26.04, else Ubuntu 24.04's. Each needs an apt list in
+// linux-deps.ts, which tests/linux-deps.test.ts checks.
+export function linuxWebkitOs(osRelease: string): string {
   const id = /^ID=(\w+)/m.exec(osRelease)?.[1];
   const version = /^VERSION_ID="?([\d.]+)/m.exec(osRelease)?.[1];
   if (id === "debian" && (version === "12" || version === "13"))
