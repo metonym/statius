@@ -29,6 +29,14 @@ Where bun test or the browsers work differently, it does what follows.
 - **One Chromium per worker,** reused by its files,
   with a fresh context per test.
   A watchdog stops it when the worker exits.
+- **Chromium renders frames as fast as it can,** not at 60 Hz,
+  so waits that end on a frame end sooner.
+  A test that races an unawaited call against input,
+  such as starting an `evaluate` and moving the mouse before it
+  resolves, can see a different order than at 60 Hz;
+  await the call first.
+  `launchOptions: { ignoreDefaultArgs: ["--disable-frame-rate-limit", "--disable-gpu-vsync"] }`
+  restores 60 Hz.
 - **WebKit starts once per file:** bun test stops the processes a file
   leaves running.
 - **`newCDPSession` needs Chromium,** as in Playwright.

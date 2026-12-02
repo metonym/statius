@@ -45,6 +45,11 @@ const CHROME_ARGS: readonly string[] = [
   "--disable-features=Translate,AcceptCHFrame,MediaRouter,OptimizationHints",
   "--disable-back-forward-cache",
   "--disable-popup-blocking",
+  // Frames come as fast as the page renders them, not at 60 Hz: statius
+  // waits in the page once per frame, so each wait ends sooner.
+  // `ignoreDefaultArgs` puts the 60 Hz clock back.
+  "--disable-frame-rate-limit",
+  "--disable-gpu-vsync",
 ];
 
 const PROFILE_PREFIX = "statius-chrome-";
