@@ -30,6 +30,14 @@ and passes it every argument it doesn't own, so `-t`, `--retry`,
 
 On Linux, `statius install webkit --with-deps` also installs WebKit's
 apt packages.
+In CI, `--background` returns at once and `statius test` waits for the
+install, so it overlaps the rest of the job's setup:
+
+```yaml
+- run: bunx statius install webkit --with-deps --background
+- run: bun run build # anything else the tests need
+- run: bunx statius test --browser webkit ./e2e/
+```
 
 ## What's covered
 

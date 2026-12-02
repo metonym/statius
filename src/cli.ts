@@ -4,6 +4,10 @@
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
+import {
+  startBackgroundInstall,
+  waitForBackgroundInstall,
+} from "./background.ts";
 import { type BrowserName, webkitOs } from "./browsers.ts";
 import { hostPlatform, nowMs, processEnv } from "./env.ts";
 import { installBrowser } from "./install.ts";
@@ -12,7 +16,7 @@ import { aptCommands, WEBKIT_APT_PACKAGES } from "./linux-deps.ts";
 const USAGE = `statius: Playwright's test API on bun test, over CDP and WebKit's pipe
 
 Usage:
-  statius install [chromium] [webkit] [--with-deps]
+  statius install [chromium] [webkit] [--with-deps] [--background]
   statius test [--browser chromium|webkit] [--base-url <url>]
                   [--serve <command>] [--workers <n>] [--motion fast|real]
                   [bun test arguments]
@@ -20,6 +24,7 @@ Usage:
 install     download browser builds into the cache (STATIUS_BROWSERS
             overrides where); with no names, Chromium. --with-deps also
             installs WebKit's apt packages on Linux, through sudo.
+            --background returns at once; statius test waits for it.
 test        run bun test with statius preloaded, so files importing
             @playwright/test and @axe-core/playwright run unchanged.
   --browser   chromium (default) or webkit
@@ -44,7 +49,10 @@ function usageError(message: string): number {
 async function install(args: readonly string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args: [...args],
-    options: { "with-deps": { type: "boolean" } },
+    options: {
+      "with-deps": { type: "boolean" },
+      background: { type: "boolean" },
+    },
     allowPositionals: true,
   });
   const names = positionals.length > 0 ? positionals : ["chromium"];
@@ -55,6 +63,16 @@ async function install(args: readonly string[]): Promise<number> {
     );
   const platform = hostPlatform();
   if (!platform) return usageError(`no browser builds for ${process.platform}`);
+  if (values.background) {
+    startBackgroundInstall(
+      import.meta.path,
+      args.filter((arg) => arg !== "--background"),
+    );
+    process.stdout.write(
+      "statius: installing in the background; statius test waits for it\n",
+    );
+    return 0;
+  }
   for (const name of names.filter(isBrowserName)) {
     if (
       values["with-deps"] &&
@@ -180,6 +198,10 @@ async function runTests(args: readonly string[]): Promise<number> {
     const started = await serve(values.serve, baseUrl);
     if (typeof started === "number") return started;
     server = started;
+  }
+  if ((await waitForBackgroundInstall()) !== 0) {
+    server?.kill();
+    return 1;
   }
   // `--parallel` gives each file fresh modules, which the runner's
   // per-file state needs, even with one worker.
