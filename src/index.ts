@@ -26,9 +26,14 @@ export type {
 } from "./driver.ts";
 export {
   type Assertions,
+  type CustomAssertions,
+  type CustomMatcher,
+  type CustomMatchers,
   type Expect,
   expect,
+  type ExpectMatcherState,
   type LocatorAssertions,
+  type MatcherReturnType,
   type PageAssertions,
   type PollAssertions,
   type ValueAssertions,

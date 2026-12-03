@@ -23,7 +23,12 @@ export type {
   CDPSession,
   ContextOptions as BrowserContextOptions,
 } from "./context.ts";
-export { type Expect, expect } from "./expect.ts";
+export {
+  type Expect,
+  expect,
+  type ExpectMatcherState,
+  type MatcherReturnType,
+} from "./expect.ts";
 export type {
   ConsoleMessage,
   Dialog,

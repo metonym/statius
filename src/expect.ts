@@ -1,10 +1,11 @@
 // Playwright's `expect`: assertions on locators and pages retry until they
 // pass or time out; any other value goes to bun:test's matchers. `soft`
 // collects a failure and lets the test go on; `poll` and `toPass` retry
-// a function.
+// a function. `extend` adds matchers, run by bun:test's own `extend`.
 
 import {
   type AsymmetricMatchersBuiltin,
+  type CustomMatcher as BunMatcher,
   expect as bunExpect,
   type MatchersBuiltin,
 } from "bun:test";
@@ -127,6 +128,66 @@ export type PollAssertions<T> = MatchersBuiltin<T, Promise<void>> & {
 
 type MessageArg = string | { readonly message?: string };
 
+// bun:test doesn't export the type of a matcher's `this`.
+type BunMatcherContext = ThisParameterType<BunMatcher<unknown, unknown[]>>;
+
+/** What `this` holds in a matcher given to `expect.extend`. */
+export interface ExpectMatcherState {
+  readonly isNot: boolean;
+  readonly promise: string;
+  readonly utils: BunMatcherContext["utils"];
+  /** The timeout of the `expect` that called the matcher. */
+  readonly timeout: number;
+}
+
+/** What a matcher given to `expect.extend` returns. */
+export interface MatcherReturnType {
+  readonly pass: boolean;
+  readonly message: () => string;
+  readonly name?: string;
+  readonly expected?: unknown;
+  readonly actual?: unknown;
+  readonly log?: readonly string[];
+}
+
+/** A matcher for `expect.extend`, called with the value under test. */
+export type CustomMatcher = (
+  this: ExpectMatcherState,
+  // eslint-disable-next-line typescript/no-explicit-any -- Playwright types the received value and arguments as any, so a matcher may narrow them
+  received: any,
+  // eslint-disable-next-line typescript/no-explicit-any -- see above
+  ...args: any[]
+) => MatcherReturnType | Promise<MatcherReturnType>;
+
+/** The matchers given to `expect.extend`, by name. */
+export type CustomMatchers = Readonly<Record<string, CustomMatcher>>;
+
+type NoMatchers = Record<never, never>;
+
+// A custom matcher as `expect(x)` offers it: without `received`, and
+// returning a promise when the matcher does, or always under `poll`.
+type CustomCalls<M, Async extends boolean> = {
+  readonly [K in keyof M]: M[K] extends (
+    this: ExpectMatcherState,
+    received: infer _,
+    ...args: infer A
+  ) => infer R
+    ? (
+        ...args: A
+      ) => Async extends true
+        ? Promise<void>
+        : R extends Promise<unknown>
+          ? Promise<void>
+          : void
+    : never;
+};
+
+/** The matchers `expect.extend` added, plain and negated. */
+export type CustomAssertions<M, Async extends boolean = false> = CustomCalls<
+  M,
+  Async
+> & { readonly not: CustomCalls<M, Async> };
+
 /**
  * What `expect(value)` offers: locator or page assertions for a locator
  * or a page, bun's matchers otherwise, and every kind for `any`, as
@@ -140,10 +201,13 @@ export type Assertions<T> = 0 extends 1 & T
       ? PageAssertions
       : ValueAssertions<T>;
 
-type ExpectFunction = <T>(value: T, message?: MessageArg) => Assertions<T>;
+type ExpectFunction<M> = <T>(
+  value: T,
+  message?: MessageArg,
+) => Assertions<T> & CustomAssertions<M>;
 
-export interface Expect extends ExpectFunction {
-  readonly soft: ExpectFunction;
+export interface Expect<M = NoMatchers> extends ExpectFunction<M> {
+  readonly soft: ExpectFunction<M>;
   poll<T>(
     fn: () => T | Promise<T>,
     options?:
@@ -152,8 +216,13 @@ export interface Expect extends ExpectFunction {
           readonly intervals?: readonly number[];
           readonly message?: string;
         }),
-  ): PollAssertions<T>;
-  configure(options: TimeoutOption & { readonly soft?: boolean }): Expect;
+  ): PollAssertions<T> & CustomAssertions<M, true>;
+  configure(options: TimeoutOption & { readonly soft?: boolean }): Expect<M>;
+  /**
+   * Returns an `expect` with `matchers` added. Each is called with the
+   * value under test, a locator or page as is, and its arguments.
+   */
+  extend<N extends CustomMatchers>(matchers: N): Expect<M & N>;
   readonly any: AsymmetricMatchersBuiltin["any"];
   readonly anything: AsymmetricMatchersBuiltin["anything"];
   readonly arrayContaining: AsymmetricMatchersBuiltin["arrayContaining"];
@@ -181,6 +250,129 @@ const show = (value: unknown): string =>
 function fail(mode: Mode, error: Error): void {
   if (mode.soft) addSoftError(error);
   else throw error;
+}
+
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+const isObject = (value: unknown): value is object =>
+  (typeof value === "object" && value !== null) || typeof value === "function";
+
+// Each matcher is registered with bun:test under a key of its own, so two
+// `extend` calls may name a matcher alike; an `expect` looks a name up in
+// its own chain of `extend`s first, then in the last `extend` anywhere,
+// since Playwright's plain `expect` sees every extension too. The map is
+// per file, as modules are, and bun:test's own registry is global anyway.
+const LATEST_KEYS = new Map<string, string>();
+
+// compat: bun:test gives a matcher no way to learn its `expect`'s
+// timeout, so it rides after the arguments, which bun:test passes on as
+// given, in an object only this key reads.
+const TIMEOUT = Symbol("statius.timeout");
+
+function timeoutArg(timeoutMs: number): unknown {
+  return { [TIMEOUT]: timeoutMs };
+}
+
+function timeoutOf(arg: unknown): number | undefined {
+  const timeoutMs: unknown = isObject(arg)
+    ? Reflect.get(arg, TIMEOUT)
+    : undefined;
+  return typeof timeoutMs === "number" ? timeoutMs : undefined;
+}
+
+type MatcherKeys = ReadonlyMap<string, string>;
+
+function matcherKey(keys: MatcherKeys, name: PropertyKey): string | undefined {
+  if (typeof name !== "string") return undefined;
+  return keys.get(name) ?? LATEST_KEYS.get(name);
+}
+
+function register(matchers: CustomMatchers, keys: MatcherKeys): MatcherKeys {
+  const next = new Map(keys);
+  const wrapped: Record<string, BunMatcher<unknown, unknown[]>> = {};
+  for (const [name, matcher] of Object.entries(matchers)) {
+    const key = `${name}$${crypto.randomUUID()}`;
+    wrapped[key] = function (received, ...args) {
+      const timeoutMs = timeoutOf(args.at(-1));
+      const state: ExpectMatcherState = {
+        isNot: this.isNot,
+        promise: this.promise,
+        utils: this.utils,
+        timeout: timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      };
+      return matcher.call(
+        state,
+        received,
+        ...(timeoutMs === undefined ? args : args.slice(0, -1)),
+      );
+    };
+    next.set(name, key);
+    LATEST_KEYS.set(name, key);
+  }
+  bunExpect.extend(wrapped);
+  return next;
+}
+
+type Modifier = "not" | "resolves" | "rejects";
+
+// Through bun:test, since it already awaits `resolves` and `rejects`,
+// flips `not` and reports the matcher's own message.
+function runCustom(
+  received: unknown,
+  mode: Mode,
+  path: readonly Modifier[],
+  key: string,
+  args: readonly unknown[],
+): unknown {
+  let chain: unknown = bunExpect(received, mode.message);
+  for (const step of path)
+    chain = isObject(chain) ? Reflect.get(chain, step) : undefined;
+  const matcher: unknown = isObject(chain)
+    ? Reflect.get(chain, key)
+    : undefined;
+  if (typeof matcher !== "function")
+    throw new Error(`expect has no matcher ${key}`);
+  const call = timeoutArg(mode.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  try {
+    const result: unknown = Reflect.apply(matcher, chain, [...args, call]);
+    return result instanceof Promise
+      ? result.catch((error: unknown) => fail(mode, asError(error)))
+      : result;
+  } catch (error) {
+    fail(mode, asError(error));
+    return undefined;
+  }
+}
+
+// A proxy, since a locator's and a page's assertions aren't bun:test's
+// and Playwright hands custom matchers a locator or page all the same.
+function withCustom<A extends object>(
+  assertions: A,
+  received: unknown,
+  mode: Mode,
+  keys: MatcherKeys,
+  path: readonly Modifier[],
+): A {
+  return new Proxy(assertions, {
+    get(target, name) {
+      // compat: read with the target as receiver, since Bun's `not`
+      // getter rejects a Proxy.
+      const property: unknown = Reflect.get(target, name);
+      if (name === "not" || name === "resolves" || name === "rejects")
+        return isObject(property)
+          ? withCustom(property, received, mode, keys, [...path, name])
+          : property;
+      const key = matcherKey(keys, name);
+      if (key !== undefined)
+        return (...args: unknown[]): unknown =>
+          runCustom(received, mode, path, key, args);
+      if (typeof property !== "function") return property;
+      return (...args: unknown[]): unknown =>
+        Reflect.apply(property, target, args);
+    },
+  });
 }
 
 function optionsOf(value: unknown): Readonly<Record<string, unknown>> {
@@ -440,39 +632,48 @@ function toMessage(message: MessageArg | undefined): string | undefined {
   return typeof message === "string" ? message : message?.message;
 }
 
-function createExpectFunction(
+function createExpectFunction<M>(
   soft: boolean,
   timeoutMs: number | undefined,
-): ExpectFunction {
-  return <T>(value: T, message?: MessageArg): Assertions<T> => {
+  keys: MatcherKeys,
+): ExpectFunction<M> {
+  return <T>(value: T, message?: MessageArg) => {
     const mode: Mode = { soft, timeoutMs, message: toMessage(message) };
-    if (value instanceof Locator)
-      return asAssertions<T>(locatorAssertions(value, mode, false));
-    if (value instanceof Page)
-      return asAssertions<T>(pageAssertions(value, mode, false));
-    return asAssertions<T>(valueAssertions(value, mode));
+    const assertions =
+      value instanceof Locator
+        ? locatorAssertions(value, mode, false)
+        : value instanceof Page
+          ? pageAssertions(value, mode, false)
+          : valueAssertions(value, mode);
+    return asAssertions<T, M>(
+      keys.size === 0 && LATEST_KEYS.size === 0
+        ? assertions
+        : withCustom(assertions, value, mode, keys, []),
+    );
   };
 }
 
-function asAssertions<T>(
+function asAssertions<T, M>(
   assertions: LocatorAssertions | PageAssertions | ValueAssertions<T>,
-): Assertions<T> {
-  // eslint-disable-next-line typescript/consistent-type-assertions -- the instanceof checks above pick the branch the conditional type names
-  return assertions as Assertions<T>;
+): Assertions<T> & CustomAssertions<M> {
+  // eslint-disable-next-line typescript/consistent-type-assertions -- the instanceof checks above pick the branch the conditional type names, and withCustom answers each name in M
+  return assertions as Assertions<T> & CustomAssertions<M>;
 }
 
-function pollAssertions<T>(
+function pollAssertions<T, M>(
   fn: () => T | Promise<T>,
   timeoutMs: number,
   intervals: readonly number[],
   message: string | undefined,
   isNot: boolean,
-): PollAssertions<T> {
+  keys: MatcherKeys,
+): PollAssertions<T> & CustomAssertions<M, true> {
   const target = bunExpect(undefined);
-  return new Proxy(fromMatchers<T>(target), {
+  return new Proxy(fromMatchers<T, M>(target), {
     get(_, key) {
       if (key === "not")
-        return pollAssertions(fn, timeoutMs, intervals, message, !isNot);
+        return pollAssertions(fn, timeoutMs, intervals, message, !isNot, keys);
+      const name = matcherKey(keys, key) ?? key;
       return async (...args: unknown[]): Promise<void> => {
         const deadline = nowMs() + timeoutMs;
         let last: unknown;
@@ -482,11 +683,16 @@ function pollAssertions<T>(
             const chosen: unknown = isNot ? matchers.not : matchers;
             const matcher: unknown =
               typeof chosen === "object" && chosen !== null
-                ? Reflect.get(chosen, key)
+                ? Reflect.get(chosen, name)
                 : undefined;
             if (typeof matcher !== "function")
               throw new Error(`expect.poll has no matcher ${String(key)}`);
-            Reflect.apply(matcher, chosen, args);
+            // A custom matcher may be async.
+            await Reflect.apply(
+              matcher,
+              chosen,
+              name === key ? args : [...args, timeoutArg(timeoutMs)],
+            );
             return;
           } catch (error) {
             last = error;
@@ -499,9 +705,11 @@ function pollAssertions<T>(
   });
 }
 
-function fromMatchers<T>(matchers: object): PollAssertions<T> {
-  // eslint-disable-next-line typescript/consistent-type-assertions -- the Proxy above replaces every matcher with one that returns a promise
-  return matchers as PollAssertions<T>;
+function fromMatchers<T, M>(
+  matchers: object,
+): PollAssertions<T> & CustomAssertions<M, true> {
+  // eslint-disable-next-line typescript/consistent-type-assertions -- the Proxy above replaces every matcher with one that returns a promise, custom ones included
+  return matchers as PollAssertions<T> & CustomAssertions<M, true>;
 }
 
 type AsymmetricMatchers = Pick<
@@ -534,9 +742,13 @@ function asymmetricMatchers(): AsymmetricMatchers {
   };
 }
 
-function createExpect(soft: boolean, timeoutMs: number | undefined): Expect {
-  return Object.assign(createExpectFunction(soft, timeoutMs), {
-    soft: createExpectFunction(true, timeoutMs),
+function createExpect<M>(
+  soft: boolean,
+  timeoutMs: number | undefined,
+  keys: MatcherKeys,
+): Expect<M> {
+  return Object.assign(createExpectFunction<M>(soft, timeoutMs, keys), {
+    soft: createExpectFunction<M>(true, timeoutMs, keys),
     poll<T>(
       fn: () => T | Promise<T>,
       options:
@@ -545,18 +757,26 @@ function createExpect(soft: boolean, timeoutMs: number | undefined): Expect {
             readonly intervals?: readonly number[];
             readonly message?: string;
           }) = {},
-    ): PollAssertions<T> {
+    ): PollAssertions<T> & CustomAssertions<M, true> {
       const opts = typeof options === "string" ? { message: options } : options;
-      return pollAssertions(
+      return pollAssertions<T, M>(
         fn,
         opts.timeout ?? timeoutMs ?? DEFAULT_TIMEOUT_MS,
         opts.intervals ?? BACKOFF_MS,
         opts.message,
         false,
+        keys,
       );
     },
-    configure(options: TimeoutOption & { readonly soft?: boolean }): Expect {
-      return createExpect(options.soft ?? soft, options.timeout ?? timeoutMs);
+    configure(options: TimeoutOption & { readonly soft?: boolean }): Expect<M> {
+      return createExpect<M>(
+        options.soft ?? soft,
+        options.timeout ?? timeoutMs,
+        keys,
+      );
+    },
+    extend<N extends CustomMatchers>(matchers: N): Expect<M & N> {
+      return createExpect<M & N>(soft, timeoutMs, register(matchers, keys));
     },
     ...asymmetricMatchers(),
   });
@@ -566,4 +786,4 @@ function createExpect(soft: boolean, timeoutMs: number | undefined): Expect {
  * Playwright's `expect`: locator and page assertions retry until they
  * pass; other values get bun:test's matchers.
  */
-export const expect: Expect = createExpect(false, undefined);
+export const expect: Expect = createExpect(false, undefined, new Map());

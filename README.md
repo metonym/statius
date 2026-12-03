@@ -45,7 +45,7 @@ install, so it overlaps the rest of the job's setup:
 
 `test` with `describe`, hooks, `use`, `extend`, `skip`/`fixme`/`fail`,
 `step` and `info()`; `expect` with every locator and page assertion,
-`soft`, `poll`, `toPass` and `configure`;
+`soft`, `poll`, `toPass`, `configure` and `extend`;
 `Page`, `Locator` and `FrameLocator` with the `getBy*` locators,
 actions, `route`, `clock`, dialogs, file choosers and `ariaSnapshot`;
 `BrowserContext` with `newCDPSession` on Chromium;

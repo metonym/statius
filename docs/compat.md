@@ -65,6 +65,18 @@ Where bun test or the browsers work differently, it does what follows.
 - **`failure().errorText` is the browser's own,** as in Playwright:
   `net::ERR_CONNECTION_REFUSED` on Chromium, WebKit's message on WebKit.
 
+## Assertions
+
+- **`expect.extend`'s matchers run through bun:test's `expect.extend`.**
+  `this.utils` is bun:test's: `matcherHint`, `printReceived`,
+  `printExpected`, `stringify`, `diff`, `printWithType`,
+  `EXPECTED_COLOR` and `RECEIVED_COLOR`.
+  A failure is the matcher's `message()`;
+  its `name`, `expected` and `actual` don't reach the report.
+- **The plain `expect` gets every extension too,** as in Playwright:
+  there the last `extend` to name a matcher wins,
+  and the `expect` an `extend` returns prefers its own.
+
 ## Config
 
 There is no `playwright.config.ts`.
@@ -96,7 +108,6 @@ Each throws or is absent until it lands:
 - **Context options:** `storageState`, `userAgent`, `geolocation`,
   `httpCredentials`, `ignoreHTTPSErrors`, `bypassCSP`,
   `serviceWorkers`, `testIdAttribute`.
-- **Assertions:** `expect.extend`.
 - **Artifacts:** traces, video, `page.pdf()`, JS and CSS coverage.
 - **Tooling:** UI mode, codegen, the HTML reporter;
   bun test's console and JUnit reporters stand in.
