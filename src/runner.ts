@@ -75,6 +75,8 @@ export interface TestInfo {
     readonly use: { readonly viewport: Viewport; readonly baseURL: string };
   };
   readonly annotations: { type: string; description?: string }[];
+  /** The test's tags and its describes', outermost first. */
+  readonly tags: readonly string[];
   readonly timeout: number;
   readonly outputDir: string;
   readonly config: { readonly workers: number };
@@ -198,6 +200,7 @@ interface Skip {
 interface Scope {
   readonly parent: Scope | null;
   readonly titles: readonly string[];
+  readonly tags: readonly string[];
   readonly beforeEach: TestBody<Fixtures>[];
   readonly afterEach: TestBody<Fixtures>[];
   use: UseOptions;
@@ -313,10 +316,17 @@ function toDefinitions(fixtures: object): FixtureDefinition[] {
   );
 }
 
-function tagsOf(details: TestDetails): string {
+function tagsOf(details: TestDetails): readonly string[] {
   const { tag } = details;
-  if (tag === undefined) return "";
-  return typeof tag === "string" ? tag : tag.join(" ");
+  if (tag === undefined) return [];
+  return typeof tag === "string" ? [tag] : tag;
+}
+
+// compat: as in Playwright, a test carries its describes' tags,
+// outermost first, then its own, each once; they end its name, so
+// `-t @tag` selects it as `--grep @tag` does.
+function chainTags(chain: readonly Scope[], own: readonly string[]): string[] {
+  return [...new Set([...chain.flatMap((s) => s.tags), ...own])];
 }
 
 /** A `test` for this file, getting its pages from `mode`. */
@@ -348,6 +358,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
   const root: Scope = {
     parent: null,
     titles: [],
+    tags: [],
     beforeEach: [],
     afterEach: [],
     use: {},
@@ -356,14 +367,18 @@ export function createTest(mode: Mode): TestType<Fixtures> {
   };
   const state: {
     current: Scope;
-    running: { readonly fixtures: Fixtures } | null;
+    running: { readonly fixtures: Fixtures; readonly info: TestInfo } | null;
     hookScope: Scope | null;
   } = { current: root, running: null, hookScope: null };
 
-  function makeInfo(titlePath: readonly string[]): TestInfo {
+  function makeInfo(
+    titlePath: readonly string[],
+    tags: readonly string[] = [],
+  ): TestInfo {
     return {
       title: titlePath.at(-1) ?? "",
       titlePath,
+      tags,
       file,
       retry: 0,
       project: {
@@ -424,9 +439,9 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     const body =
       typeof detailsOrBody === "function" ? detailsOrBody : maybeBody;
     const details = typeof detailsOrBody === "function" ? {} : detailsOrBody;
-    const tags = tagsOf(details);
-    const name = tags ? `${title} ${tags}` : title;
     const scope = state.current;
+    const tags = chainTags(scopeChain(scope), tagsOf(details));
+    const name = tags.length > 0 ? `${title} ${tags.join(" ")}` : title;
     if (kind === "skip" || !body) {
       // eslint-disable-next-line bun:test/no-disabled-tests -- Playwright's test.skip(title, body) registers a skipped test
       bunTest.skip(name, () => {});
@@ -438,7 +453,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
         (merged, s) => ({ ...merged, ...s.use }),
         {},
       );
-      const info = makeInfo([...chain.flatMap((s) => s.titles), title]);
+      const info = makeInfo([...chain.flatMap((s) => s.titles), title], tags);
       const { page, context } = await mode.setup(use, session);
       // Every test, since a kept page may come from a file that differed.
       await page.setMotion(use.motion ?? "real");
@@ -469,7 +484,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
           } else record[fixture] = value;
         }
         const fixtures = asFixtures<Fixtures>(record);
-        state.running = { fixtures };
+        state.running = { fixtures, info };
         takeSoftErrors();
         for (const s of chain)
           for (const skip of s.skips)
@@ -546,9 +561,14 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     if (!body) throw new Error("test.describe needs a body");
     const title = typeof titleOrBody === "string" ? titleOrBody : "";
     const parent = state.current;
+    const details =
+      typeof detailsOrBody === "object" && detailsOrBody !== null
+        ? detailsOrBody
+        : {};
     const scope: Scope = {
       parent,
       titles: title ? [title] : [],
+      tags: tagsOf(details),
       beforeEach: [],
       afterEach: [],
       use: {},
@@ -666,7 +686,9 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       afterAll: allHook((fn) => bunAfterAll(fn)),
       step: <T>(_title: string, body: () => T | Promise<T>): Promise<T> =>
         Promise.resolve().then(body),
-      info: (): TestInfo => makeInfo(state.running ? [] : state.current.titles),
+      // compat: inside a test, Playwright's test.info() is that test's.
+      info: (): TestInfo =>
+        state.running?.info ?? makeInfo(state.current.titles),
       slow: () => {
         state.current.timeoutMs = timeoutOf(state.current) * 3;
       },
