@@ -31,10 +31,10 @@ export type {
 export {
   type Assertions,
   type CustomAssertions,
-  type CustomMatcher,
   type CustomMatchers,
   type Expect,
   expect,
+  type ExpectMatcher,
   type ExpectMatcherState,
   type LocatorAssertions,
   type MatcherReturnType,

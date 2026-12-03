@@ -152,7 +152,7 @@ export interface MatcherReturnType {
 }
 
 /** A matcher for `expect.extend`, called with the value under test. */
-export type CustomMatcher = (
+export type ExpectMatcher = (
   this: ExpectMatcherState,
   // eslint-disable-next-line typescript/no-explicit-any -- Playwright types the received value and arguments as any, so a matcher may narrow them
   received: any,
@@ -161,7 +161,7 @@ export type CustomMatcher = (
 ) => MatcherReturnType | Promise<MatcherReturnType>;
 
 /** The matchers given to `expect.extend`, by name. */
-export type CustomMatchers = Readonly<Record<string, CustomMatcher>>;
+export type CustomMatchers = Readonly<Record<string, ExpectMatcher>>;
 
 type NoMatchers = Record<never, never>;
 
