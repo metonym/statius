@@ -236,10 +236,10 @@ export interface BrowserDriver {
     readonly keepable?: boolean;
   }): Promise<ContextDriver>;
   /**
-   * The context and page an earlier file in this worker kept, with its
+   * A context and page an earlier file kept, on `url` when given, with its
    * cookies and permissions cleared; null when there's none.
    */
-  takeKept?(): Promise<KeptPage | null>;
+  takeKept?(url?: string): Promise<KeptPage | null>;
   /** Disconnects; the browser may outlive it for the worker's next file. */
   disconnect(): Promise<void>;
 }

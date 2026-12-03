@@ -65,7 +65,9 @@ export function hostMode(options: HostOptions): Mode {
       ...(use.launchOptions ? { launchOptions: use.launchOptions } : {}),
       keepable: true,
     });
-    const kept = await context.takeKept();
+    const kept = await context.takeKept(
+      new URL(options.page, session.baseUrl || undefined).href,
+    );
     const p = kept ?? (await context.newPage());
     onHost = kept !== null && isHost(p.url());
     if (kept && !onHost) await p.navigate("about:blank");

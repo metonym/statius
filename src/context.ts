@@ -162,12 +162,12 @@ export class BrowserContext implements PageContext {
    * cleared; null when there's none, on WebKit, or once this context
    * has started.
    */
-  async takeKept(): Promise<Page | null> {
+  async takeKept(url?: string): Promise<Page | null> {
     if (this.driver) return null;
     const browser = await this.session.driver(
       this.options.launchOptions?.ignoreDefaultArgs ?? [],
     );
-    const kept = (await browser.takeKept?.()) ?? null;
+    const kept = (await browser.takeKept?.(url)) ?? null;
     if (!kept) return null;
     this.driver = Promise.resolve(kept.context);
     return this.wrap(kept.page);

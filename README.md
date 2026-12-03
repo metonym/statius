@@ -26,6 +26,7 @@ and passes it every argument it doesn't own, so `-t`, `--retry`,
 | `--base-url <url>`           | what `page.goto("/x")` resolves against                                 |
 | `--serve <command>`          | starts a server unless `--base-url` already answers, and stops it after |
 | `--workers <n>`              | files at once, one browser each; 1 by default                           |
+| `--daemon`                   | lease Chromium from the machine's daemon; see below                     |
 
 On Linux, `statius install webkit --with-deps` also installs WebKit's
 apt packages, and keeps them beside the browsers:
@@ -92,6 +93,30 @@ and resets the viewport, emulated media and permissions.
 On Chromium, a worker keeps its loaded host page for its next file,
 with cookies, storage and permissions cleared,
 so only a worker's first file loads it.
+
+## The daemon
+
+`statius test --daemon` leases Chromium from one daemon per machine,
+started by the first run that asks and stopped after 10 idle minutes.
+Its browsers stay up between runs, a host page a file kept is there for
+the next run's first file, and a `--serve` command stays up for the
+next run.
+At most 2 browsers serve every run, worktree and agent on the machine,
+and a new run waits, up to 15 s, while the load average is past the
+core count.
+A run that can't reach it launches its own browser, as without it.
+
+```sh
+statius test --daemon --base-url http://localhost:5173 ./e2e/button.test.ts
+statius daemon status
+statius daemon stop
+```
+
+It's for the loop you run after each edit:
+a one-file run skips the browser's launch,
+the host page's load and the server's start.
+CI runs once per job, so leave it off there.
+WebKit runs without it.
 
 ## Fast motion
 

@@ -10,6 +10,13 @@ import {
   waitForBackgroundInstall,
 } from "./background.ts";
 import { type BrowserName, browsersDirectory, webkitOs } from "./browsers.ts";
+import {
+  askDaemon,
+  ensureDaemon,
+  holdServe,
+  statiusVersion,
+} from "./daemon-client.ts";
+import { runDaemon } from "./daemon.ts";
 import { hostPlatform, nowMs, processEnv } from "./env.ts";
 import { installBrowser } from "./install.ts";
 import { aptPlan, WEBKIT_APT_PACKAGES } from "./linux-deps.ts";
@@ -19,7 +26,9 @@ const USAGE = `statius: Playwright's test API on bun test, over CDP and WebKit's
 Usage:
   statius install [chromium] [webkit] [--with-deps] [--background]
   statius test [--browser chromium|webkit] [--base-url <url>]
-                  [--serve <command>] [--workers <n>] [bun test arguments]
+                  [--serve <command>] [--workers <n>] [--daemon]
+                  [bun test arguments]
+  statius daemon [status|stop]
 
 install     download browser builds into the cache (STATIUS_BROWSERS
             overrides where); with no names, Chromium. --with-deps also
@@ -32,7 +41,12 @@ test        run bun test with statius preloaded, so files importing
   --serve     a command that serves --base-url; started unless the URL
               already answers, stopped after the run
   --workers   files run at once (default 1); one browser per worker
+  --daemon    lease Chromium from the machine's daemon, started if none
+              runs: browsers and host pages stay warm between runs, at
+              most 2 browsers serve every run, and --serve stays up
   Every other argument goes to bun test: files, -t, --retry, --shard.
+daemon      the daemon's browsers, leases and servers, or stop it; it
+            stops itself after 10 idle minutes
 
 Exit: 0 done, 1 tests or an install failed, 2 called wrong.`;
 
@@ -169,6 +183,7 @@ const OWN_OPTIONS = {
   "base-url": { type: "string" },
   serve: { type: "string" },
   workers: { type: "string" },
+  daemon: { type: "boolean" },
 } as const;
 
 async function runTests(args: readonly string[]): Promise<number> {
@@ -203,17 +218,34 @@ async function runTests(args: readonly string[]): Promise<number> {
     typeof values["base-url"] === "string"
       ? values["base-url"]
       : (processEnv().STATIUS_BASE_URL ?? "");
+  const daemon =
+    values.daemon === true && (await ensureDaemon(import.meta.path));
+  if (values.daemon === true && !daemon)
+    process.stderr.write("statius: no daemon; this run launches its own\n");
   let server: Bun.Subprocess | null = null;
+  let held: { release(): void } | null = null;
   if (typeof values.serve === "string") {
     if (!baseUrl) return usageError("--serve needs --base-url to wait on");
-    const started = await serve(values.serve, baseUrl);
-    if (typeof started === "number") return started;
-    server = started;
+    // Through a running daemon, --daemon or not: the server outlives the
+    // run for the next one, and the daemon stays up while a run holds it,
+    // so a run that found the daemon's server answering keeps it.
+    held = await holdServe(
+      values.serve,
+      process.cwd(),
+      baseUrl,
+      SERVE_TIMEOUT_MS + 5_000,
+    );
+    if (!held) {
+      const started = await serve(values.serve, baseUrl);
+      if (typeof started === "number") return started;
+      server = started;
+    }
   }
   const installed = await waitForBackgroundInstall();
   process.stderr.write(installed.output);
   if (installed.code !== 0) {
     server?.kill();
+    held?.release();
     return 1;
   }
   // `--parallel` gives each file fresh modules, which the runner's
@@ -234,6 +266,9 @@ async function runTests(args: readonly string[]): Promise<number> {
         STATIUS_BROWSER: browser,
         STATIUS_BASE_URL: baseUrl,
         STATIUS_WORKERS: String(workers),
+        ...(daemon
+          ? { STATIUS_DAEMON: "1", STATIUS_RUN: `${process.pid}-${nowMs()}` }
+          : {}),
       },
     },
   );
@@ -242,7 +277,31 @@ async function runTests(args: readonly string[]): Promise<number> {
     server.kill();
     await server.exited;
   }
+  held?.release();
   return code === 0 ? 0 : 1;
+}
+
+async function daemonCommand(args: readonly string[]): Promise<number> {
+  const [action = "status"] = args;
+  if (action === "run") {
+    await runDaemon(statiusVersion());
+    return 0;
+  }
+  if (action !== "status" && action !== "stop")
+    return usageError(
+      `daemon: no action ${JSON.stringify(action)} (status, stop)`,
+    );
+  const reply = await askDaemon({ op: action });
+  if (!reply) {
+    process.stdout.write("statius: no daemon running\n");
+    return 0;
+  }
+  process.stdout.write(
+    action === "stop"
+      ? "statius: daemon stopped\n"
+      : `${JSON.stringify(reply, null, 2)}\n`,
+  );
+  return 0;
 }
 
 async function main(args: readonly string[]): Promise<number> {
@@ -268,7 +327,10 @@ async function main(args: readonly string[]): Promise<number> {
   }
   if (command === "install") return install(rest);
   if (command === "test") return runTests(rest);
-  return usageError(`no command ${JSON.stringify(command)} (install, test)`);
+  if (command === "daemon") return daemonCommand(rest);
+  return usageError(
+    `no command ${JSON.stringify(command)} (install, test, daemon)`,
+  );
 }
 
 process.exitCode = await main(process.argv.slice(2));

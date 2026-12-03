@@ -1,0 +1,266 @@
+// The browser daemon: one process per machine and statius version that
+// owns the Chromiums, so a run leases one instead of launching it, and a
+// host page a file kept is there for the next run's first file. Runs,
+// worktrees and agents share at most two browsers. It also keeps a run's
+// `--serve` command up between runs. It exits after it's been idle.
+//
+// Each request is one line of JSON on a Unix socket, answered by one.
+// A lease lasts as long as its connection: a run that ends, or crashes,
+// closes it.
+
+import { rmSync } from "node:fs";
+import { availableParallelism, loadavg, tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  forgetChromium,
+  launchChromium,
+  type RunningChromium,
+} from "./chromium-launch.ts";
+import { nowMs, processEnv } from "./env.ts";
+import { isRecord, text } from "./json.ts";
+
+const BROWSERS_PER_KEY = 2;
+// Two runs share a browser before a second starts: each page is its own
+// renderer anyway, so sharing saves the browser's own memory.
+const LEASES_PER_BROWSER = 2;
+const LOAD_WAIT_MS = 15_000;
+const SERVE_TIMEOUT_MS = 120_000;
+const IDLE_MS = 10 * 60_000;
+
+// `STATIUS_DAEMON_SOCKET` moves it, so a test runs its own daemon and
+// leaves the person's alone.
+export function daemonSocket(version: string): string {
+  return (
+    processEnv().STATIUS_DAEMON_SOCKET ??
+    join(tmpdir(), `statius-${version}.sock`)
+  );
+}
+
+interface Browser {
+  running: RunningChromium;
+  leases: number;
+}
+
+interface Serve {
+  readonly command: string;
+  readonly cwd: string;
+  readonly url: string;
+  readonly process: Bun.Subprocess;
+}
+
+async function answers(url: string): Promise<boolean> {
+  try {
+    await fetch(url, { signal: AbortSignal.timeout(2000) });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Over the DevTools endpoint's HTTP side, which answers while the
+// browser lives, so a dead one is relaunched before it's leased.
+function alive(running: RunningChromium): Promise<boolean> {
+  return answers(
+    `${running.url.replace(/^ws:/, "http:").replace(/\/devtools\/.*$/, "")}/json/version`,
+  );
+}
+
+type Reply = Record<string, unknown>;
+
+export async function runDaemon(version: string): Promise<void> {
+  const socketPath = daemonSocket(version);
+  const idleMs = Number(processEnv().STATIUS_DAEMON_IDLE_MS ?? IDLE_MS);
+  const browsers = new Map<string, Browser[]>();
+  const serves = new Map<string, Serve>();
+  const launching = new Map<string, Promise<Browser>>();
+  let leases = 0;
+  // A run holding a server keeps the daemon up, `--daemon` or not: its
+  // server would go with it.
+  let serveHolds = 0;
+  // So the load gate holds back a run's first lease, not each of its
+  // files', which cost every file seconds.
+  const runs = new Map<string, number>();
+  let lastActive = nowMs();
+
+  async function lease(
+    args: readonly string[],
+    run: string,
+  ): Promise<{ reply: Reply; browser: Browser }> {
+    const started = nowMs();
+    const known = nowMs() - (runs.get(run) ?? -Infinity) < 60_000;
+    runs.set(run, nowMs());
+    for (const [id, seen] of runs) if (nowMs() - seen > 60_000) runs.delete(id);
+    // Load-aware: a new run waits while the machine is past its cores,
+    // up to a limit, so parallel agents don't pile browsers on a loaded
+    // machine; one run alone never waits, nor a run already going.
+    while (
+      !known &&
+      leases > 0 &&
+      (loadavg()[0] ?? 0) > availableParallelism() &&
+      nowMs() - started < LOAD_WAIT_MS
+    )
+      await Bun.sleep(250);
+    const key = args.join(" ");
+    const list = browsers.get(key) ?? [];
+    browsers.set(key, list);
+    for (const browser of [...list]) {
+      if (browser.leases === 0 && !(await alive(browser.running))) {
+        forgetChromium(browser.running);
+        list.splice(list.indexOf(browser), 1);
+      }
+    }
+    let browser = [...list].sort((a, b) => a.leases - b.leases)[0];
+    if (
+      !browser ||
+      (browser.leases >= LEASES_PER_BROWSER && list.length < BROWSERS_PER_KEY)
+    ) {
+      let pending = launching.get(key);
+      if (!pending) {
+        pending = launchChromium(args).then((running) => {
+          const fresh = { running, leases: 0 };
+          list.push(fresh);
+          return fresh;
+        });
+        launching.set(key, pending);
+        void pending.finally(() => launching.delete(key));
+      }
+      browser = await pending;
+    }
+    browser.leases++;
+    leases++;
+    return {
+      reply: {
+        ok: true,
+        url: browser.running.url,
+        profile: browser.running.profile,
+        waitedMs: Math.round(nowMs() - started),
+      },
+      browser,
+    };
+  }
+
+  async function serve(command: string, cwd: string, url: string) {
+    if (await answers(url)) return { ok: true, started: false };
+    const key = `${cwd}\n${command}`;
+    let running = serves.get(key);
+    if (!running || running.process.exitCode !== null) {
+      running = {
+        command,
+        cwd,
+        url,
+        process: Bun.spawn(["sh", "-c", command], {
+          cwd,
+          stdio: ["ignore", "ignore", "ignore"],
+        }),
+      };
+      serves.set(key, running);
+    }
+    const deadline = nowMs() + SERVE_TIMEOUT_MS;
+    while (!(await answers(url))) {
+      if (running.process.exitCode !== null)
+        return { ok: false, error: `${command} exited before serving ${url}` };
+      if (nowMs() > deadline)
+        return { ok: false, error: `${command} didn't serve ${url}` };
+      await Bun.sleep(100);
+    }
+    return { ok: true, started: true };
+  }
+
+  function status(): Reply {
+    return {
+      ok: true,
+      version,
+      pid: process.pid,
+      leases,
+      browsers: [...browsers.values()].flat().map((b) => ({
+        profile: b.running.profile,
+        leases: b.leases,
+      })),
+      serves: [...serves.values()].map((s) => ({
+        command: s.command,
+        cwd: s.cwd,
+        url: s.url,
+      })),
+      idleMs: leases > 0 ? 0 : Math.round(nowMs() - lastActive),
+    };
+  }
+
+  function shutdown(): void {
+    for (const s of serves.values()) s.process.kill();
+    rmSync(socketPath, { force: true });
+    // The browsers' watchdogs stop them when this process exits.
+    process.exit(0);
+  }
+
+  const held = new WeakMap<object, Browser>();
+  const holdsServe = new WeakSet<object>();
+  rmSync(socketPath, { force: true });
+  Bun.listen<{ buffer: string }>({
+    unix: socketPath,
+    socket: {
+      open(socket) {
+        socket.data = { buffer: "" };
+      },
+      async data(socket, chunk) {
+        socket.data.buffer += new TextDecoder().decode(chunk);
+        const end = socket.data.buffer.indexOf("\n");
+        if (end < 0) return;
+        const line = socket.data.buffer.slice(0, end);
+        socket.data.buffer = socket.data.buffer.slice(end + 1);
+        let reply: Reply;
+        try {
+          const request: unknown = JSON.parse(line);
+          const op = isRecord(request) ? text(request, "op") : undefined;
+          // Status and stop don't count as use, or asking would keep an
+          // idle daemon up.
+          if (op === "lease" || op === "serve") lastActive = nowMs();
+          if (op === "lease" && isRecord(request)) {
+            const args = Array.isArray(request.args)
+              ? request.args.map(String)
+              : [];
+            const leased = await lease(args, text(request, "run") ?? "");
+            reply = leased.reply;
+            held.set(socket, leased.browser);
+          } else if (op === "serve" && isRecord(request)) {
+            reply = await serve(
+              text(request, "command") ?? "",
+              text(request, "cwd") ?? ".",
+              text(request, "url") ?? "",
+            );
+            if (reply.ok === true) {
+              serveHolds++;
+              holdsServe.add(socket);
+            }
+          } else if (op === "status") reply = status();
+          else if (op === "stop") {
+            socket.write(`${JSON.stringify({ ok: true })}\n`);
+            socket.end();
+            shutdown();
+            return;
+          } else reply = { ok: false, error: `no op ${String(op)}` };
+        } catch (error) {
+          reply = { ok: false, error: String(error) };
+        }
+        socket.write(`${JSON.stringify(reply)}\n`);
+      },
+      close(socket) {
+        if (holdsServe.delete(socket)) {
+          serveHolds--;
+          lastActive = nowMs();
+        }
+        const browser = held.get(socket);
+        if (!browser) return;
+        held.delete(socket);
+        browser.leases--;
+        leases--;
+        lastActive = nowMs();
+      },
+    },
+  });
+  for (;;) {
+    await Bun.sleep(Math.min(30_000, idleMs));
+    if (leases === 0 && serveHolds === 0 && nowMs() - lastActive >= idleMs)
+      shutdown();
+  }
+}

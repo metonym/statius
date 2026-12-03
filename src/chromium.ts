@@ -3,7 +3,16 @@
 // a click's move, press and release go out without waiting for replies,
 // and a route or dialog can answer while an evaluation is in flight.
 
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -12,6 +21,7 @@ import {
   launchChromium,
   type RunningChromium,
 } from "./chromium-launch.ts";
+import { leaseChromium } from "./daemon-client.ts";
 import type {
   Box,
   BrowserDriver,
@@ -111,24 +121,33 @@ export async function connectChromium(
   ignoreDefaultArgs: readonly string[],
 ): Promise<BrowserDriver> {
   const args = chromiumArgs(ignoreDefaultArgs);
-  let running = await launchChromium(args);
+  // With `statius test --daemon`, the daemon's browser, leased for as
+  // long as this file is connected; without one, this worker's own.
+  const lease =
+    processEnv().STATIUS_DAEMON === "1" ? await leaseChromium(args) : null;
+  let running = lease
+    ? { url: lease.url, profile: lease.profile }
+    : await launchChromium(args);
   let connection: Connection;
   try {
     connection = await connect(running);
   } catch {
     // A Chrome that died since an earlier file started it: start another.
-    forgetChromium(running);
+    lease?.release();
+    if (!lease) forgetChromium(running);
     running = await launchChromium(args);
     connection = await connect(running);
   }
+  const released = lease && running.url === lease.url ? lease : null;
   // The browser outlives this file, so the contexts it made must not,
   // except one it keeps for the worker's next file.
   const contexts = new Set<string>();
-  // In the worker's own profile, so only its next file finds it.
-  const keptFile = join(running.profile, "statius-kept.json");
+  // In the browser's profile, so the files that share the browser find
+  // them: one worker's, or every run's through the daemon.
+  const keptDir = join(running.profile, "statius-kept");
   const open = (id: string): ChromiumContext => {
     contexts.add(id);
-    return createContext(connection, id, keptFile, () => contexts.delete(id));
+    return createContext(connection, id, keptDir, () => contexts.delete(id));
   };
   return {
     name: "chromium",
@@ -141,15 +160,10 @@ export async function connectChromium(
         requireText(reply, "browserContextId", "createBrowserContext"),
       );
     },
-    async takeKept() {
-      if (!existsSync(keptFile)) return null;
-      const kept: unknown = JSON.parse(readFileSync(keptFile, "utf8"));
-      rmSync(keptFile, { force: true });
-      const browserContextId = isRecord(kept)
-        ? text(kept, "browserContextId")
-        : undefined;
-      const targetId = isRecord(kept) ? text(kept, "targetId") : undefined;
-      if (!browserContextId || !targetId) return null;
+    async takeKept(url) {
+      const kept = claimKept(keptDir, url);
+      if (!kept) return null;
+      const { browserContextId, targetId } = kept;
       const targets = await connection.browser("Target.getTargets");
       const alive = list(targets, "targetInfos").some(
         (info) =>
@@ -181,6 +195,7 @@ export async function connectChromium(
       );
       contexts.clear();
       await connection.close();
+      released?.release();
     },
   };
 }
@@ -194,6 +209,88 @@ const PERMISSION_BY_NAME: ReadonlyMap<string, string> = new Map([
   ["notifications", "notifications"],
 ]);
 
+const MAX_KEPT = 4;
+
+interface Kept {
+  readonly browserContextId: string;
+  readonly targetId: string;
+  readonly url: string;
+}
+
+// The host page puts a fixture's query in its URL, so a kept page
+// matches on origin and path.
+function samePage(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return parsed.origin + parsed.pathname;
+  } catch {
+    return url;
+  }
+}
+
+// The oldest kept entries past `room`, claimed, oldest first: their
+// contexts are disposed so a newer page can be kept.
+function claimOldest(dir: string, room: number): Kept[] {
+  if (!existsSync(dir)) return [];
+  const entries = readdirSync(dir)
+    .filter((name) => name.endsWith(".json"))
+    .map((name) => ({ name, at: statSync(join(dir, name)).mtimeMs }))
+    .sort((a, b) => a.at - b.at);
+  const evicted: Kept[] = [];
+  for (const { name } of entries.slice(0, Math.max(0, entries.length - room))) {
+    const entry = join(dir, name);
+    const claimed = `${entry}.${process.pid}`;
+    try {
+      renameSync(entry, claimed);
+    } catch {
+      continue;
+    }
+    const raw: unknown = JSON.parse(readFileSync(claimed, "utf8"));
+    rmSync(claimed, { force: true });
+    if (isRecord(raw) && typeof raw.browserContextId === "string")
+      evicted.push({
+        browserContextId: raw.browserContextId,
+        targetId: "",
+        url: "",
+      });
+  }
+  return evicted;
+}
+
+// Renaming an entry claims it: of two processes that try, one wins, so a
+// page goes to one file only. One on another URL is put back.
+function claimKept(dir: string, url: string | undefined): Kept | null {
+  if (!existsSync(dir)) return null;
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    const entry = join(dir, name);
+    const claimed = `${entry}.${process.pid}`;
+    try {
+      renameSync(entry, claimed);
+    } catch {
+      continue;
+    }
+    const raw: unknown = JSON.parse(readFileSync(claimed, "utf8"));
+    const kept: Kept | null =
+      isRecord(raw) &&
+      typeof raw.browserContextId === "string" &&
+      typeof raw.targetId === "string"
+        ? {
+            browserContextId: raw.browserContextId,
+            targetId: raw.targetId,
+            url: typeof raw.url === "string" ? raw.url : "",
+          }
+        : null;
+    if (kept && url !== undefined && samePage(kept.url) !== samePage(url)) {
+      renameSync(claimed, entry);
+      continue;
+    }
+    rmSync(claimed, { force: true });
+    if (kept) return kept;
+  }
+  return null;
+}
+
 interface ChromiumContext extends ContextDriver {
   track(page: PageDriver, targetId: string): void;
 }
@@ -201,7 +298,7 @@ interface ChromiumContext extends ContextDriver {
 function createContext(
   connection: Connection,
   browserContextId: string,
-  keptFile: string,
+  keptDir: string,
   release: () => void,
 ): ChromiumContext {
   const targets = new Map<PageDriver, string>();
@@ -225,7 +322,19 @@ function createContext(
       const targetId = targets.get(page);
       if (targetId === undefined)
         return Promise.reject(new Error("keep: the page isn't this context's"));
-      writeFileSync(keptFile, JSON.stringify({ browserContextId, targetId }));
+      // A browser holds a few, so pages don't pile up when files keep
+      // more than they take: the oldest go to make room.
+      for (const old of claimOldest(keptDir, MAX_KEPT - 1))
+        void connection
+          .browser("Target.disposeBrowserContext", {
+            browserContextId: old.browserContextId,
+          })
+          .catch(() => undefined);
+      mkdirSync(keptDir, { recursive: true });
+      writeFileSync(
+        join(keptDir, `${targetId}.json`),
+        JSON.stringify({ browserContextId, targetId, url: page.url() }),
+      );
       release();
       return Promise.resolve();
     },
