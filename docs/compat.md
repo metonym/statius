@@ -49,6 +49,22 @@ Where bun test or the browsers work differently, it does what follows.
   Return a value instead.
 - **Firefox isn't supported.**
 
+## The network
+
+- **The page's network events start when a test first listens.**
+  On Chromium, a request already in flight when the first `request`,
+  `response`, `requestfinished` or `requestfailed` listener
+  (or `waitForRequest`, `waitForResponse`) arrives isn't reported.
+- **`headers()` and `allHeaders()` are the same:**
+  the headers the browser reports as it sends the request,
+  without the cookies Playwright's `allHeaders()` adds on Chromium.
+- **`waitForRequest` and `waitForResponse` time out after 10 s,**
+  statius's action timeout, not 30 s.
+- **A request has no `frame()`, `timing()`, `sizes()`,
+  `serverAddr()` or `securityDetails()`.**
+- **`failure().errorText` is the browser's own,** as in Playwright:
+  `net::ERR_CONNECTION_REFUSED` on Chromium, WebKit's message on WebKit.
+
 ## Config
 
 There is no `playwright.config.ts`.
@@ -63,10 +79,10 @@ Each throws or is absent until it lands:
 
 - **Visual comparison:** `toHaveScreenshot`, `toMatchSnapshot`.
   `page.screenshot()` and `locator.screenshot()` work.
-- **Network:** `request` and `response` events, `waitForRequest`,
-  `waitForResponse`, `context.route`, `routeFromHAR`,
-  `setExtraHTTPHeaders`, the `request` fixture (`APIRequestContext`).
-  `page.route` works.
+- **Network:** `context.route`, `routeFromHAR`, `setExtraHTTPHeaders`,
+  the `request` fixture (`APIRequestContext`),
+  the context's `request` and `response` events.
+  `page.route` and the page's network events work.
 - **Frames:** `page.frames()`, `mainFrame()`, `frame()`;
   `frameLocator` and `contentFrame()` work.
 - **More pages:** `popup` events and `opener()`;

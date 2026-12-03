@@ -41,6 +41,7 @@ export {
 } from "./host.ts";
 export type { ClickInput, MouseButtonOptions } from "./input.ts";
 export { installBrowser, type InstallResult } from "./install.ts";
+export { type Request, type Response } from "./network.ts";
 export {
   ACTION_TIMEOUT_MS,
   type ClickOptions,
@@ -63,6 +64,7 @@ export {
   type ScreenshotOptions,
   type TextOptions,
   type TimeoutOptions,
+  type UrlMatch,
   type WaitState,
 } from "./page.ts";
 export {

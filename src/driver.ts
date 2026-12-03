@@ -110,7 +110,42 @@ export interface ConsoleEvent {
   readonly text: string;
 }
 
-/** Events a page reports; `detached` once the browser closed it. */
+/**
+ * A request the page sent. Each hop of a redirect is its own request,
+ * with its own `id`.
+ */
+export interface RequestEvent {
+  readonly id: string;
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly postData: Uint8Array | null;
+  /** Playwright's lowercase names: `document`, `fetch`, `script`. */
+  readonly resourceType: string;
+  readonly isNavigation: boolean;
+  /** The `id` of the hop that redirected to this one. */
+  readonly redirectedFrom: string | null;
+}
+
+export interface ResponseEvent {
+  readonly requestId: string;
+  readonly url: string;
+  readonly status: number;
+  readonly statusText: string;
+  readonly headers: Readonly<Record<string, string>>;
+  /** The body, once the request finished; a redirect's rejects. */
+  body(): Promise<Uint8Array>;
+}
+
+export interface RequestFailedEvent {
+  readonly requestId: string;
+  readonly errorText: string;
+}
+
+/**
+ * Events a page reports; `detached` once the browser closed it.
+ * A driver may report the network events only once one has a listener.
+ */
 export interface PageEvents {
   console: ConsoleEvent;
   pageerror: Error;
@@ -118,6 +153,11 @@ export interface PageEvents {
   filechooser: FileChooserEvent;
   url: string;
   detached: undefined;
+  request: RequestEvent;
+  response: ResponseEvent;
+  /** The request's id, once its body has loaded. */
+  requestfinished: string;
+  requestfailed: RequestFailedEvent;
 }
 
 export type PageListener<K extends keyof PageEvents> = (

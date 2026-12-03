@@ -21,6 +21,13 @@ import type {
 import { nowMs, processEnv } from "./env.ts";
 import { createInput, type Keyboard, type Mouse } from "./input.ts";
 import { isRecord, number, text } from "./json.ts";
+import {
+  NETWORK_EVENTS,
+  type NetworkEvents,
+  type Request,
+  type Response,
+  trackNetwork,
+} from "./network.ts";
 import type { Step, TextMatch } from "./page-engine.ts";
 import { poll } from "./poll.ts";
 import { createRoute, type Route, toUrlPattern } from "./route.ts";
@@ -138,7 +145,7 @@ export interface ConsoleMessage {
 }
 
 /** The events `page.on` and `page.waitForEvent` deliver. */
-export interface PageEventMap {
+export interface PageEventMap extends NetworkEvents {
   console: ConsoleMessage;
   pageerror: Error;
   dialog: Dialog;
@@ -147,6 +154,10 @@ export interface PageEventMap {
 }
 
 type Listener = (payload: never) => void;
+
+/** A URL glob or RegExp, or a predicate on the request or response. */
+export type UrlMatch<T> =
+  string | RegExp | ((payload: T) => boolean | Promise<boolean>);
 
 /** The context a page belongs to, as `page.context()` returns it. */
 export interface PageContext {
@@ -284,6 +295,7 @@ export class Page {
     readonly handler: (route: Route) => unknown;
   }[] = [];
   private closed = false;
+  private tracking = false;
   private scriptsEnabled = true;
   private motionRate = 1;
 
@@ -403,6 +415,12 @@ export class Page {
     let set = this.listeners.get(event);
     if (!set) this.listeners.set(event, (set = new Set()));
     set.add(listener);
+    // A driver may report the network only once asked, so the page asks
+    // when a test first listens.
+    if (NETWORK_EVENTS.has(event) && !this.tracking) {
+      this.tracking = true;
+      trackNetwork(this.driver, (name, payload) => this.emit(name, payload));
+    }
     return this;
   }
 
@@ -461,6 +479,74 @@ export class Page {
       }, opts.timeout ?? ACTION_TIMEOUT_MS);
       this.on(event, listener);
     });
+  }
+
+  waitForRequest(
+    match: UrlMatch<Request>,
+    options: TimeoutOptions = {},
+  ): Promise<Request> {
+    return this.waitForUrl("request", match, options);
+  }
+
+  waitForResponse(
+    match: UrlMatch<Response>,
+    options: TimeoutOptions = {},
+  ): Promise<Response> {
+    return this.waitForUrl("response", match, options);
+  }
+
+  private waitForUrl<K extends "request" | "response">(
+    event: K,
+    match: UrlMatch<PageEventMap[K]>,
+    options: TimeoutOptions,
+  ): Promise<PageEventMap[K]> {
+    const name = event === "request" ? "waitForRequest" : "waitForResponse";
+    const matches = this.urlMatcher(match);
+    const timeoutMs = options.timeout ?? ACTION_TIMEOUT_MS;
+    return new Promise((resolve, reject) => {
+      const stop = (): void => {
+        clearTimeout(timer);
+        this.off(event, listener);
+      };
+      // The predicate may be async, so a later payload can match first.
+      const listener = (payload: PageEventMap[K]): void => {
+        Promise.resolve(matches(payload)).then(
+          (matched) => {
+            if (!matched) return;
+            stop();
+            resolve(payload);
+          },
+          (error: unknown) => {
+            stop();
+            reject(error instanceof Error ? error : new Error(String(error)));
+          },
+        );
+      };
+      const timer = setTimeout(() => {
+        stop();
+        reject(
+          new Error(
+            `${name}: Timeout ${timeoutMs}ms exceeded while waiting for event "${event}"`,
+          ),
+        );
+      }, timeoutMs);
+      this.on(event, listener);
+    });
+  }
+
+  // compat: Playwright's URL match: a glob, resolved against baseURL
+  // unless it starts with `*`, a RegExp, or a predicate.
+  private urlMatcher<T extends Request | Response>(
+    match: UrlMatch<T>,
+  ): (payload: T) => boolean | Promise<boolean> {
+    if (typeof match === "function") return match;
+    const { baseUrl } = this.owner;
+    const glob =
+      typeof match === "string" && baseUrl && !match.startsWith("*")
+        ? (URL.parse(match, baseUrl)?.href ?? match)
+        : match;
+    const pattern = toUrlPattern(glob);
+    return (payload) => pattern.test(payload.url());
   }
 
   /** Calls the page engine's `name` with `args`. */

@@ -34,6 +34,7 @@ import {
   record,
   requireText,
   text,
+  texts,
 } from "./json.ts";
 import { createRpcChannel, type RpcChannel } from "./rpc.ts";
 import { launchWebKit } from "./webkit-launch.ts";
@@ -281,6 +282,10 @@ function emptyListeners(): Listeners {
     filechooser: new Set(),
     url: new Set(),
     detached: new Set(),
+    request: new Set(),
+    response: new Set(),
+    requestfinished: new Set(),
+    requestfailed: new Set(),
   };
 }
 
@@ -491,6 +496,10 @@ async function createPage(
   let timezone: string | null = null;
   let decide: ((request: RouteRequest) => Promise<RouteDecision>) | null = null;
   let lastConsole: { event: ConsoleEvent; count: number } | null = null;
+  // Requests in flight, by target and requestId, since each target is its
+  // own process. Each redirect hop reuses the requestId, so a hop gets
+  // its own id.
+  const hops = new Map<string, { id: string; count: number }>();
 
   function emit<K extends keyof PageEvents>(
     event: K,
@@ -823,6 +832,36 @@ async function createPage(
       case "Network.requestIntercepted":
         void answerRequest(session, params);
         return;
+      case "Network.requestWillBeSent":
+        onRequest(session, params);
+        return;
+      case "Network.responseReceived": {
+        const hop = hops.get(hopKey(session, params));
+        if (hop)
+          emitResponse(
+            session,
+            params,
+            hop.id,
+            record(params, "response"),
+            true,
+          );
+        return;
+      }
+      case "Network.loadingFinished":
+      case "Network.loadingFailed": {
+        const key = hopKey(session, params);
+        const hop = hops.get(key);
+        if (!hop) return;
+        hops.delete(key);
+        if (method === "Network.loadingFinished")
+          emit("requestfinished", hop.id);
+        else
+          emit("requestfailed", {
+            requestId: hop.id,
+            errorText: text(params, "errorText") ?? "failed",
+          });
+        return;
+      }
       case "Page.fileChooserOpened":
         void openFileChooser(session, params);
         return;
@@ -875,6 +914,70 @@ async function createPage(
     lastConsole.count = count;
   }
 
+  function hopKey(session: TargetSession, params: JsonRecord): string {
+    return `${session.targetId} ${text(params, "requestId") ?? ""}`;
+  }
+
+  function onRequest(session: TargetSession, params: JsonRecord): void {
+    const key = hopKey(session, params);
+    const request = record(params, "request");
+    const redirect = record(params, "redirectResponse");
+    let hop = hops.get(key);
+    let redirectedFrom: string | null = null;
+    // compat: as in Playwright, a redirect ends the hop before it with its
+    // response, and the next hop is a new request.
+    if (hop && Object.keys(redirect).length) {
+      redirectedFrom = hop.id;
+      emitResponse(session, params, hop.id, redirect, false);
+      emit("requestfinished", hop.id);
+      hop = { id: `${key}#${hop.count + 1}`, count: hop.count + 1 };
+    } else hop = { id: key, count: 0 };
+    hops.set(key, hop);
+    const type = text(params, "type") ?? "Other";
+    const postData = text(request, "postData");
+    emit("request", {
+      id: hop.id,
+      url: text(request, "url") ?? "",
+      method: text(request, "method") ?? "GET",
+      headers: texts(request, "headers"),
+      // Playwright's WebKit sends the body base64-encoded.
+      postData: postData === undefined ? null : Buffer.from(postData, "base64"),
+      resourceType: type.toLowerCase(),
+      isNavigation:
+        type === "Document" && text(params, "frameId") === session.mainFrameId,
+      redirectedFrom,
+    });
+  }
+
+  function emitResponse(
+    session: TargetSession,
+    params: JsonRecord,
+    id: string,
+    response: JsonRecord,
+    hasBody: boolean,
+  ): void {
+    emit("response", {
+      requestId: id,
+      url: text(response, "url") ?? "",
+      status: number(response, "status") ?? 0,
+      statusText: text(response, "statusText") ?? "",
+      headers: texts(response, "headers"),
+      body: async () => {
+        if (!hasBody)
+          throw new Error(
+            "Response body is unavailable for redirect responses",
+          );
+        const reply = await session.send("Network.getResponseBody", {
+          requestId: text(params, "requestId"),
+        });
+        return Buffer.from(
+          text(reply, "body") ?? "",
+          reply.base64Encoded === true ? "base64" : "utf8",
+        );
+      },
+    });
+  }
+
   async function answerRequest(
     session: TargetSession,
     params: JsonRecord,
@@ -891,14 +994,11 @@ async function createPage(
       await pass();
       return;
     }
-    const headers: Record<string, string> = {};
-    for (const [name, value] of Object.entries(record(request, "headers")))
-      if (typeof value === "string") headers[name] = value;
     const postData = text(request, "postData");
     const routeRequest: RouteRequest = {
       url,
       method: text(request, "method") ?? "GET",
-      headers,
+      headers: texts(request, "headers"),
       postData:
         postData === undefined
           ? null

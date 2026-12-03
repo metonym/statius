@@ -49,6 +49,7 @@ import {
   record,
   requireText,
   text,
+  texts,
 } from "./json.ts";
 import { createSequencer } from "./order.ts";
 import { createRpcChannel, type RpcChannel } from "./rpc.ts";
@@ -371,7 +372,30 @@ function emptyListeners(): Listeners {
     filechooser: new Set(),
     url: new Set(),
     detached: new Set(),
+    request: new Set(),
+    response: new Set(),
+    requestfinished: new Set(),
+    requestfailed: new Set(),
   };
+}
+
+const NETWORK_EVENTS: ReadonlySet<string> = new Set([
+  "request",
+  "response",
+  "requestfinished",
+  "requestfailed",
+]);
+
+// compat: newer Chromium sends a body in `postDataEntries`, older
+// in `postData`.
+function postBytes(request: JsonRecord): Uint8Array | null {
+  const entries = list(request, "postDataEntries");
+  if (entries.length)
+    return Buffer.concat(
+      entries.map((entry) => Buffer.from(text(entry, "bytes") ?? "", "base64")),
+    );
+  const postData = text(request, "postData");
+  return postData === undefined ? null : Buffer.from(postData);
 }
 
 const MOUSE_TYPE = {
@@ -411,6 +435,10 @@ async function attachPage(
   let mainFrameId = "";
   let globalObject: Promise<string> | null = null;
   let decide: ((request: RouteRequest) => Promise<RouteDecision>) | null = null;
+  let networkEnabled = false;
+  // Each redirect hop reuses the protocol's requestId, so a hop gets its
+  // own id: the requestId, then `requestId#1`, `#2`.
+  const hops = new Map<string, { id: string; count: number }>();
 
   function emit<K extends keyof PageEvents>(
     event: K,
@@ -482,6 +510,35 @@ async function attachPage(
       case "Fetch.requestPaused":
         void answerRequest(params);
         return;
+      case "Network.requestWillBeSent":
+        onRequest(params);
+        return;
+      case "Network.responseReceived": {
+        const hop = hops.get(text(params, "requestId") ?? "");
+        if (hop)
+          emitResponse(
+            text(params, "requestId") ?? "",
+            hop.id,
+            record(params, "response"),
+            true,
+          );
+        return;
+      }
+      case "Network.loadingFinished":
+      case "Network.loadingFailed": {
+        const requestId = text(params, "requestId") ?? "";
+        const hop = hops.get(requestId);
+        if (!hop) return;
+        hops.delete(requestId);
+        if (method === "Network.loadingFinished")
+          emit("requestfinished", hop.id);
+        else
+          emit("requestfailed", {
+            requestId: hop.id,
+            errorText: text(params, "errorText") ?? "net::ERR_FAILED",
+          });
+        return;
+      }
       case "Page.fileChooserOpened": {
         const backendNodeId = number(params, "backendNodeId");
         emit("filechooser", {
@@ -526,16 +583,69 @@ async function attachPage(
     }
   }
 
+  function onRequest(params: JsonRecord): void {
+    const requestId = text(params, "requestId") ?? "";
+    const request = record(params, "request");
+    let hop = hops.get(requestId);
+    let redirectedFrom: string | null = null;
+    // compat: as in Playwright, a redirect ends the hop before it with its
+    // response, and the next hop is a new request.
+    const redirect = record(params, "redirectResponse");
+    if (hop && Object.keys(redirect).length) {
+      redirectedFrom = hop.id;
+      emitResponse(requestId, hop.id, redirect, false);
+      emit("requestfinished", hop.id);
+      hop = { id: `${requestId}#${hop.count + 1}`, count: hop.count + 1 };
+    } else hop = { id: requestId, count: 0 };
+    hops.set(requestId, hop);
+    const type = text(params, "type") ?? "Other";
+    emit("request", {
+      id: hop.id,
+      url: (text(request, "url") ?? "") + (text(request, "urlFragment") ?? ""),
+      method: text(request, "method") ?? "GET",
+      headers: texts(request, "headers"),
+      postData: postBytes(request),
+      resourceType: type.toLowerCase(),
+      isNavigation:
+        type === "Document" && requestId === text(params, "loaderId"),
+      redirectedFrom,
+    });
+  }
+
+  function emitResponse(
+    requestId: string,
+    id: string,
+    response: JsonRecord,
+    hasBody: boolean,
+  ): void {
+    emit("response", {
+      requestId: id,
+      url: text(response, "url") ?? "",
+      status: number(response, "status") ?? 0,
+      statusText: text(response, "statusText") ?? "",
+      headers: texts(response, "headers"),
+      body: async () => {
+        if (!hasBody)
+          throw new Error(
+            "Response body is unavailable for redirect responses",
+          );
+        const reply = await direct("Network.getResponseBody", { requestId });
+        const body = text(reply, "body") ?? "";
+        return Buffer.from(
+          body,
+          reply.base64Encoded === true ? "base64" : "utf8",
+        );
+      },
+    });
+  }
+
   async function answerRequest(params: JsonRecord): Promise<void> {
     const requestId = text(params, "requestId") ?? "";
     const request = record(params, "request");
-    const headers: Record<string, string> = {};
-    for (const [name, value] of Object.entries(record(request, "headers")))
-      if (typeof value === "string") headers[name] = value;
     const routeRequest: RouteRequest = {
       url: text(request, "url") ?? "",
       method: text(request, "method") ?? "GET",
-      headers,
+      headers: texts(request, "headers"),
       postData: text(request, "postData") ?? null,
     };
     // A request the page has moved on from can't be answered; Playwright
@@ -852,6 +962,13 @@ async function attachPage(
     },
     on(event, listener) {
       listeners[event].add(listener);
+      // compat: Playwright reports the network always; statius asks
+      // Chromium for it once a test listens, and calls after this one
+      // queue behind the request.
+      if (NETWORK_EVENTS.has(event) && !networkEnabled) {
+        networkEnabled = true;
+        void send("Network.enable").catch(() => undefined);
+      }
     },
     off(event, listener) {
       listeners[event].delete(listener);

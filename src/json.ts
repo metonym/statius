@@ -38,3 +38,12 @@ export function requireText(value: unknown, key: string, from: string): string {
   if (field === undefined) throw new Error(`${from}: no ${key} in the reply`);
   return field;
 }
+
+// Headers arrive as an object whose values a protocol promises are
+// strings; anything else is dropped rather than trusted.
+export function texts(value: unknown, key: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, field] of Object.entries(record(value, key)))
+    if (typeof field === "string") out[name] = field;
+  return out;
+}
