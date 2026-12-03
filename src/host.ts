@@ -178,6 +178,13 @@ export function hostMode(options: HostOptions): Mode {
     },
     async teardown(p) {
       p.removeAllListeners();
+      // A page a test opened, a popup say, ends with it: only the host
+      // page carries over to the next test, or the worker's next file.
+      await Promise.all(
+        (context?.pages() ?? [])
+          .filter((other) => other !== p)
+          .map((other) => other.close()),
+      );
       // What a test set on the shared page and context ends with it.
       await p.unrouteAll();
       await context?.unrouteAll();

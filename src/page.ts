@@ -63,6 +63,10 @@ const ENGINE_CALL =
 // `(0, eval)` is an indirect eval, so the source runs in the page's
 // global scope, statements included.
 const EVAL_SOURCE = "function (source) { return (0, eval)(source); }";
+// "complete" comes after "interactive", so it ends either wait.
+const LOAD_STATE = `function (wanted) {
+  return document.readyState === "complete" || document.readyState === wanted;
+}`;
 
 // compat: Playwright's `selectors.setTestIdAttribute` sets it for every
 // page after; a context's `testIdAttribute` option for its own.
@@ -175,6 +179,15 @@ export interface PageEventMap extends NetworkEvents {
   dialog: Dialog;
   filechooser: FileChooser;
   close: Page;
+  /** A page this one opened, with `window.open` or a link's `target`. */
+  popup: Page;
+}
+
+/** The events `context.on` and `context.waitForEvent` deliver. */
+export interface ContextEventMap {
+  /** Each new page in the context, popups included. */
+  page: Page;
+  close: PageContext;
 }
 
 type Listener = (payload: never) => void;
@@ -210,6 +223,26 @@ export interface PageContext {
   newCDPSession(page: Page): Promise<CDPSession>;
   newPage(): Promise<Page>;
   pages(): Page[];
+  on<K extends keyof ContextEventMap>(
+    event: K,
+    listener: (payload: ContextEventMap[K]) => unknown,
+  ): this;
+  once<K extends keyof ContextEventMap>(
+    event: K,
+    listener: (payload: ContextEventMap[K]) => unknown,
+  ): this;
+  off<K extends keyof ContextEventMap>(
+    event: K,
+    listener: (payload: ContextEventMap[K]) => unknown,
+  ): this;
+  waitForEvent<K extends keyof ContextEventMap>(
+    event: K,
+    options?:
+      | (TimeoutOptions & {
+          readonly predicate?: (payload: ContextEventMap[K]) => boolean;
+        })
+      | ((payload: ContextEventMap[K]) => boolean),
+  ): Promise<ContextEventMap[K]>;
   /** HTTP requests that share the context's cookies. */
   readonly request: APIRequestContext;
   cookies(urls?: string | readonly string[]): Promise<Cookie[]>;
@@ -249,6 +282,11 @@ interface PageSetup {
   readonly httpCredentials?: HttpCredentials;
   readonly ignoreHTTPSErrors: boolean;
   readonly bypassCSP: boolean;
+  /**
+   * A popup, held before its first script: no frame comes until it
+   * runs, so the viewport is set without waiting for one.
+   */
+  readonly held?: boolean;
 }
 
 function toTextMatch(match: string | RegExp): TextMatch {
@@ -333,6 +371,7 @@ export class Page {
   readonly driver: PageDriver;
   private readonly owner: PageOwner;
   private readonly contextRef: () => PageContext;
+  private readonly openerPage: Page | null;
   private viewport: Viewport = DEFAULT_VIEWPORT;
   private deviceScaleFactor = 1;
   private mobile = false;
@@ -368,10 +407,12 @@ export class Page {
     driver: PageDriver,
     owner: PageOwner,
     context: () => PageContext,
+    opener: Page | null = null,
   ) {
     this.driver = driver;
     this.owner = owner;
     this.contextRef = context;
+    this.openerPage = opener;
     const input = createInput(driver);
     this.keyboard = input.keyboard;
     this.mouse = input.mouse;
@@ -446,7 +487,15 @@ export class Page {
       await this.driver.setHttpCredentials(setup.httpCredentials);
     if (setup.ignoreHTTPSErrors) await this.driver.setIgnoreHTTPSErrors(true);
     if (setup.bypassCSP) await this.driver.setBypassCSP(true);
-    await this.setViewportSize(setup.viewport ?? DEFAULT_VIEWPORT);
+    const viewport = setup.viewport ?? DEFAULT_VIEWPORT;
+    if (setup.held) {
+      this.viewport = { width: viewport.width, height: viewport.height };
+      await this.driver.setViewport(
+        this.viewport,
+        this.deviceScaleFactor,
+        this.mobile,
+      );
+    } else await this.setViewportSize(viewport);
     const { colorScheme, reducedMotion, forcedColors, contrast } = setup.media;
     if (colorScheme ?? reducedMotion ?? forcedColors ?? contrast)
       await this.emulateMedia(setup.media);
@@ -459,6 +508,20 @@ export class Page {
 
   context(): PageContext {
     return this.contextRef();
+  }
+
+  /**
+   * The page that opened this one, for a popup; null for any other page,
+   * and once the opener has closed.
+   */
+  opener(): Promise<Page | null> {
+    const opener = this.openerPage;
+    return Promise.resolve(opener && !opener.isClosed() ? opener : null);
+  }
+
+  /** statius: the context reports a popup this page opened through it. */
+  reportPopup(popup: Page): void {
+    this.emit("popup", popup);
   }
 
   /** statius: the attribute this page's `getByTestId` matches. */
@@ -742,7 +805,24 @@ export class Page {
     await this.install();
   }
 
-  async waitForLoadState(): Promise<void> {}
+  /**
+   * Waits until the document has reached `state`: a `goto` has waited
+   * already, so this is for a popup or a page a click navigated.
+   */
+  async waitForLoadState(
+    state: "load" | "domcontentloaded" | "networkidle" = "load",
+    options: TimeoutOptions = {},
+  ): Promise<void> {
+    // compat: "networkidle" waits for load, as `goto`'s does.
+    await poll(
+      async () =>
+        (await this.driver.call(LOAD_STATE, [
+          state === "domcontentloaded" ? "interactive" : "complete",
+        ])) === true,
+      options.timeout ?? ACTION_TIMEOUT_MS,
+      `waitForLoadState("${state}")`,
+    );
+  }
 
   async waitForURL(
     url: string | RegExp,

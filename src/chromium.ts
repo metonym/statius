@@ -37,6 +37,7 @@ import type {
   PageDriver,
   PageEvents,
   PageListener,
+  PopupEvent,
   RouteDecision,
   RouteRequest,
   Viewport,
@@ -44,6 +45,7 @@ import type {
 } from "./driver.ts";
 import { nowMs, processEnv } from "./env.ts";
 import {
+  flag,
   isRecord,
   type JsonRecord,
   list,
@@ -62,7 +64,11 @@ type SessionHandler = (method: string, params: JsonRecord) => void;
 interface Connection {
   readonly browser: Send;
   session(id: string, handler: SessionHandler): Send;
+  /** Sends to a session without taking its events. */
+  send(id: string, method: string, params?: JsonRecord): Promise<JsonRecord>;
   dropSession(id: string): void;
+  /** Hands the browser session's own events to `handler`. */
+  onBrowserEvent(handler: SessionHandler): void;
   close(): Promise<void>;
 }
 
@@ -81,6 +87,7 @@ async function connect(running: RunningChromium): Promise<Connection> {
     );
   });
   const handlers = new Map<string, SessionHandler>();
+  let browserHandler: SessionHandler | null = null;
   const rpc: RpcChannel = createRpcChannel(
     (message) => socket.send(message),
     (message) => {
@@ -90,7 +97,10 @@ async function connect(running: RunningChromium): Promise<Connection> {
         method === "Target.detachedFromTarget"
           ? text(params, "sessionId")
           : text(message, "sessionId");
-      if (sessionId === undefined) return;
+      if (sessionId === undefined) {
+        browserHandler?.(method, params);
+        return;
+      }
       handlers.get(sessionId)?.(
         method === "Target.detachedFromTarget" ? "detached" : method,
         params,
@@ -111,7 +121,12 @@ async function connect(running: RunningChromium): Promise<Connection> {
       return (method, params = {}) =>
         rpc.send({ method, params, sessionId: id });
     },
+    send: (id, method, params = {}) =>
+      rpc.send({ method, params, sessionId: id }),
     dropSession: (id) => handlers.delete(id),
+    onBrowserEvent(handler) {
+      browserHandler = handler;
+    },
     async close() {
       const deadline = nowMs() + DRAIN_TIMEOUT_MS;
       while (rpc.inFlight() > 0 && nowMs() < deadline) await Bun.sleep(5);
@@ -144,14 +159,40 @@ export async function connectChromium(
   const released = lease && running.url === lease.url ? lease : null;
   // The browser outlives this file, so the contexts it made must not,
   // except one it keeps for the worker's next file.
-  const contexts = new Set<string>();
+  const contexts = new Map<string, ChromiumContext>();
   // In the browser's profile, so the files that share the browser find
   // them: one worker's, or every run's through the daemon.
   const keptDir = join(running.profile, "statius-kept");
   const open = (id: string): ChromiumContext => {
-    contexts.add(id);
-    return createContext(connection, id, keptDir, () => contexts.delete(id));
+    const context = createContext(connection, id, keptDir, () =>
+      contexts.delete(id),
+    );
+    contexts.set(id, context);
+    return context;
   };
+  // A new target waits for the debugger, so a popup's context can set
+  // it up before its first script runs, as Playwright does. Any other
+  // goes on at once: a page from `newPage`, which attaches on its own,
+  // and other runs' pages in a daemon's browser. A session that doesn't
+  // hold its target is left be: `attachToTarget` reports its own here.
+  connection.onBrowserEvent((method, params) => {
+    if (method !== "Target.attachedToTarget") return;
+    if (flag(params, "waitingForDebugger") !== true) return;
+    const sessionId = text(params, "sessionId") ?? "";
+    const info = record(params, "targetInfo");
+    const context = contexts.get(text(info, "browserContextId") ?? "");
+    if (context && text(info, "openerId") !== undefined)
+      context.adopt(sessionId, info);
+    else void letGo(connection, sessionId);
+  });
+  // compat: Chromium reports a popup only to a browser-wide auto-attach;
+  // a page's own session gets its frames and workers only.
+  await connection.browser("Target.setAutoAttach", {
+    autoAttach: true,
+    waitForDebuggerOnStart: true,
+    flatten: true,
+    filter: [{ type: "page" }],
+  });
   return {
     name: "chromium",
     // Chromium sets the locale per page, in `setLocale`.
@@ -190,7 +231,7 @@ export async function connectChromium(
     },
     async disconnect() {
       await Promise.all(
-        [...contexts].map((browserContextId) =>
+        [...contexts.keys()].map((browserContextId) =>
           connection
             .browser("Target.disposeBrowserContext", { browserContextId })
             .catch(() => undefined),
@@ -296,6 +337,19 @@ function claimKept(dir: string, url: string | undefined): Kept | null {
 
 interface ChromiumContext extends ContextDriver {
   track(page: PageDriver, targetId: string): void;
+  /** Takes a popup, from the session the browser attached it on. */
+  adopt(sessionId: string, targetInfo: JsonRecord): void;
+}
+
+// A waiting target runs only once each session that holds it says so;
+// the session goes after, since the page isn't this connection's.
+async function letGo(connection: Connection, sessionId: string): Promise<void> {
+  await connection
+    .send(sessionId, "Runtime.runIfWaitingForDebugger")
+    .catch(() => undefined);
+  await connection
+    .browser("Target.detachFromTarget", { sessionId })
+    .catch(() => undefined);
 }
 
 function createContext(
@@ -309,8 +363,32 @@ function createContext(
     targets.set(page, targetId);
     page.on("detached", () => targets.delete(page));
   };
+  let popupListener: ((popup: PopupEvent) => void) | null = null;
   return {
     track,
+    adopt(sessionId, targetInfo) {
+      const targetId = text(targetInfo, "targetId") ?? "";
+      const openerId = text(targetInfo, "openerId");
+      openPage(connection, targetId, sessionId, true).then(
+        (popup) => {
+          track(popup.driver, targetId);
+          const opener =
+            [...targets].find(([, id]) => id === openerId)?.[0] ?? null;
+          if (popupListener)
+            popupListener({
+              page: popup.driver,
+              opener,
+              resume: () => popup.resume(),
+            });
+          else void popup.resume();
+        },
+        // A popup that closed as it opened: let its target go.
+        () => void letGo(connection, sessionId),
+      );
+    },
+    onPopup(listener) {
+      popupListener = listener;
+    },
     async newPage() {
       const target = await connection.browser("Target.createTarget", {
         url: "about:blank",
@@ -449,13 +527,32 @@ async function attachPage(
     flatten: true,
   });
   const sessionId = requireText(attached, "sessionId", "attachToTarget");
+  return (await openPage(connection, targetId, sessionId)).driver;
+}
 
+interface OpenedPage {
+  readonly driver: PageDriver;
+  /** Runs a held target, as `PopupEvent` does. */
+  resume(): Promise<void>;
+}
+
+// A popup's target is `held`: it waits for the debugger, and one opened
+// with noopener answers nothing until it runs. Its calls go out in order
+// and return at once, and `resume` runs it, then waits for their replies,
+// so its first request already meets the routes, as Playwright's does.
+async function openPage(
+  connection: Connection,
+  targetId: string,
+  sessionId: string,
+  held = false,
+): Promise<OpenedPage> {
   const listeners = emptyListeners();
   const protocolListeners = new Map<
     string,
     Set<(params: JsonRecord) => void>
   >();
   const waiters = new Map<string, Set<() => void>>();
+  const firstCommit = Promise.withResolvers<void>();
   let currentUrl = "about:blank";
   let mainFrameId = "";
   let globalObject: Promise<string> | null = null;
@@ -501,11 +598,22 @@ async function attachPage(
   // globalThis lookup a queued call waits on use `direct`, since holding
   // them back behind that call could deadlock it.
   const sequence = createSequencer();
-  const send: typeof direct = (method, params = {}) =>
+  const ordered: typeof direct = (method, params = {}) =>
     sequence(
       () => params,
       (ready) => direct(method, ready),
     );
+  let unanswered: Promise<unknown>[] | null = held ? [] : null;
+  const send: typeof direct = (method, params = {}) => {
+    const reply = ordered(method, params);
+    if (!unanswered) return reply;
+    unanswered.push(reply.catch(() => undefined));
+    return Promise.resolve({});
+  };
+  // Init scripts get statius's own ids, since a held page's call returns
+  // before the browser names the script.
+  const initScripts = new Map<string, Promise<string>>();
+  let nextScriptId = 0;
 
   function handleEvent(method: string, params: JsonRecord): void {
     switch (method) {
@@ -515,6 +623,7 @@ async function attachPage(
           currentUrl =
             (text(frame, "url") ?? "") + (text(frame, "urlFragment") ?? "");
           globalObject = null;
+          firstCommit.resolve();
           emit("url", currentUrl);
         }
         return;
@@ -609,6 +718,7 @@ async function attachPage(
       }
       case "detached":
         connection.dropSession(sessionId);
+        firstCommit.resolve();
         emit("detached", undefined);
         return;
       default:
@@ -821,7 +931,8 @@ async function attachPage(
     send("Page.setInterceptFileChooserDialog", { enabled: true }),
   ]);
   const mainFrame = record(record(tree, "frameTree"), "frame");
-  mainFrameId = text(mainFrame, "id") ?? "";
+  // A held page's tree hasn't come; its main frame is named for its target.
+  mainFrameId = text(mainFrame, "id") ?? targetId;
   // A kept page is still on the document an earlier file left it on.
   currentUrl =
     (text(mainFrame, "url") ?? currentUrl) +
@@ -851,7 +962,7 @@ async function attachPage(
     return record(reply, "result").value;
   }
 
-  return {
+  const driver: PageDriver = {
     protocol: {
       send: (method, params) => send(method, params ?? {}),
       on(event, listener) {
@@ -886,17 +997,25 @@ async function attachPage(
     },
     url: () => currentUrl,
     async addInitScript(source) {
-      const reply = await send("Page.addScriptToEvaluateOnNewDocument", {
+      nextScriptId += 1;
+      const id = String(nextScriptId);
+      const identifier = ordered("Page.addScriptToEvaluateOnNewDocument", {
         source,
-      });
-      return requireText(
-        reply,
-        "identifier",
-        "addScriptToEvaluateOnNewDocument",
+      }).then((reply) =>
+        requireText(reply, "identifier", "addScriptToEvaluateOnNewDocument"),
       );
+      initScripts.set(id, identifier);
+      if (unanswered) unanswered.push(identifier.catch(() => undefined));
+      else await identifier;
+      return id;
     },
-    async removeInitScript(identifier) {
-      await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    async removeInitScript(id) {
+      const identifier = initScripts.get(id);
+      if (identifier === undefined) return;
+      initScripts.delete(id);
+      await send("Page.removeScriptToEvaluateOnNewDocument", {
+        identifier: await identifier,
+      });
     },
     async setViewport(viewport: Viewport, deviceScaleFactor, mobile) {
       await send("Emulation.setDeviceMetricsOverride", {
@@ -1086,6 +1205,16 @@ async function attachPage(
       await connection
         .browser("Target.closeTarget", { targetId })
         .catch(() => undefined);
+    },
+  };
+  return {
+    driver,
+    async resume() {
+      const pending = unanswered ?? [];
+      unanswered = null;
+      await ordered("Runtime.runIfWaitingForDebugger").catch(() => undefined);
+      await Promise.all(pending);
+      await firstCommit.promise;
     },
   };
 }

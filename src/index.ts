@@ -54,6 +54,7 @@ export {
   ACTION_TIMEOUT_MS,
   type ClickOptions,
   type ConsoleMessage,
+  type ContextEventMap,
   DEFAULT_VIEWPORT,
   type Dialog,
   type FileChooser,

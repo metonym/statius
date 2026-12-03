@@ -20,15 +20,19 @@ import type {
   Geolocation,
   HttpCredentials,
   PageDriver,
+  PopupEvent,
   RouteDecision,
 } from "./driver.ts";
 import { isRecord } from "./json.ts";
 import type * as PageEngineModule from "./page-engine.ts";
 import {
+  ACTION_TIMEOUT_MS,
+  type ContextEventMap,
   DEFAULT_VIEWPORT,
   type MediaOptions,
   Page,
   type PageContext,
+  type TimeoutOptions,
 } from "./page.ts";
 import {
   type APIRequestContext,
@@ -212,6 +216,10 @@ export class BrowserContext implements PageContext {
   private readonly options: ContextOptions;
   private readonly openPages: Page[] = [];
   private readonly closeListeners: (() => void)[] = [];
+  private readonly listeners = new Map<
+    string,
+    Set<(payload: never) => unknown>
+  >();
   private readonly initScripts: {
     readonly script: string | ((arg: unknown) => unknown);
     readonly arg: unknown;
@@ -220,6 +228,7 @@ export class BrowserContext implements PageContext {
   private extraHeaders: Readonly<Record<string, string>>;
   private settings: Settings;
   private driver: Promise<ContextDriver> | null = null;
+  private closed = false;
   private requestContext: APIRequestContext | null = null;
 
   constructor(session: Session, options: ContextOptions = {}) {
@@ -241,6 +250,7 @@ export class BrowserContext implements PageContext {
         }),
       )
       .then(async (driver) => {
+        driver.onPopup((popup) => void this.adopt(popup));
         const { storageState } = this.options;
         if (storageState !== undefined)
           await loadStorageState(driver, await readStorageState(storageState));
@@ -319,7 +329,35 @@ export class BrowserContext implements PageContext {
   }
 
   async newPage(): Promise<Page> {
-    return this.wrap(await (await this.contextDriver()).newPage());
+    const page = await this.wrap(await (await this.contextDriver()).newPage());
+    this.emit("page", page);
+    return page;
+  }
+
+  // compat: Playwright reports a popup once its first document has
+  // committed, set up as a new page is, so the context's routes see its
+  // first request.
+  private async adopt(popup: PopupEvent): Promise<void> {
+    const opener =
+      this.openPages.find((page) => page.driver === popup.opener) ?? null;
+    let page: Page | null = null;
+    try {
+      page = await this.wrap(popup.page, { opener });
+    } catch {
+      // A popup that closed while it was set up; it still has to run.
+    }
+    // One that never commits, a download say, is reported all the same.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      popup.resume(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ACTION_TIMEOUT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (!page || page.isClosed()) return;
+    this.emit("page", page);
+    opener?.reportPopup(page);
   }
 
   /**
@@ -335,6 +373,7 @@ export class BrowserContext implements PageContext {
     );
     const kept = (await browser.takeKept?.(url)) ?? null;
     if (!kept) return null;
+    kept.context.onPopup((popup) => void this.adopt(popup));
     this.driver = Promise.resolve(kept.context);
     return this.wrap(kept.page);
   }
@@ -356,7 +395,10 @@ export class BrowserContext implements PageContext {
     await driver.keep(page.driver);
   }
 
-  private async wrap(driver: PageDriver): Promise<Page> {
+  private async wrap(
+    driver: PageDriver,
+    popup: { readonly opener: Page | null } | null = null,
+  ): Promise<Page> {
     const page = new Page(
       driver,
       {
@@ -367,6 +409,7 @@ export class BrowserContext implements PageContext {
         testIdAttribute: () => this.settings.testIdAttribute,
       },
       () => this,
+      popup?.opener ?? null,
     );
     this.openPages.push(page);
     page.on("close", () => {
@@ -400,6 +443,7 @@ export class BrowserContext implements PageContext {
         : {}),
       ignoreHTTPSErrors: this.options.ignoreHTTPSErrors === true,
       bypassCSP: this.options.bypassCSP === true,
+      held: popup !== null,
     });
     for (const { script, arg } of this.initScripts)
       await page.addInitScript(script, arg);
@@ -410,6 +454,70 @@ export class BrowserContext implements PageContext {
 
   pages(): Page[] {
     return [...this.openPages];
+  }
+
+  private emit<K extends keyof ContextEventMap>(
+    event: K,
+    payload: ContextEventMap[K],
+  ): void {
+    for (const listener of this.listeners.get(event) ?? [])
+      (listener satisfies (payload: never) => unknown)(
+        fromPage<never>(payload),
+      );
+  }
+
+  on<K extends keyof ContextEventMap>(
+    event: K,
+    listener: (payload: ContextEventMap[K]) => unknown,
+  ): this {
+    let set = this.listeners.get(event);
+    if (!set) this.listeners.set(event, (set = new Set()));
+    set.add(listener);
+    return this;
+  }
+
+  once<K extends keyof ContextEventMap>(
+    event: K,
+    listener: (payload: ContextEventMap[K]) => unknown,
+  ): this {
+    const wrapper = (payload: ContextEventMap[K]): void => {
+      this.off(event, wrapper);
+      listener(payload);
+    };
+    return this.on(event, wrapper);
+  }
+
+  off<K extends keyof ContextEventMap>(
+    event: K,
+    listener: (payload: ContextEventMap[K]) => unknown,
+  ): this {
+    this.listeners.get(event)?.delete(listener);
+    return this;
+  }
+
+  waitForEvent<K extends keyof ContextEventMap>(
+    event: K,
+    options:
+      | (TimeoutOptions & {
+          readonly predicate?: (payload: ContextEventMap[K]) => boolean;
+        })
+      | ((payload: ContextEventMap[K]) => boolean) = {},
+  ): Promise<ContextEventMap[K]> {
+    const opts =
+      typeof options === "function" ? { predicate: options } : options;
+    return new Promise((resolve, reject) => {
+      const listener = (payload: ContextEventMap[K]): void => {
+        if (opts.predicate && !opts.predicate(payload)) return;
+        clearTimeout(timer);
+        this.off(event, listener);
+        resolve(payload);
+      };
+      const timer = setTimeout(() => {
+        this.off(event, listener);
+        reject(new Error(`waitForEvent("${event}"): timed out`));
+      }, opts.timeout ?? ACTION_TIMEOUT_MS);
+      this.on(event, listener);
+    });
   }
 
   async grantPermissions(
@@ -531,14 +639,16 @@ export class BrowserContext implements PageContext {
   }
 
   async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
     for (const listener of this.closeListeners.splice(0)) listener();
     await this.requestContext?.dispose();
     this.requestContext = null;
     await Promise.all(this.openPages.splice(0).map((page) => page.close()));
-    if (!this.driver) return;
     const driver = this.driver;
     this.driver = null;
-    await (await driver).dispose();
+    if (driver) await (await driver).dispose();
+    this.emit("close", this);
   }
 }
 

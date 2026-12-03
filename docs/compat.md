@@ -51,6 +51,8 @@ Where bun test or the browsers work differently, it does what follows.
 - **`testIdAttribute` is a context option too,**
   for `browser.newContext`, besides `test.use`
   and `selectors.setTestIdAttribute`; `selectors` has nothing else.
+- **`waitForLoadState("networkidle")` waits for `load`,**
+  as `goto`'s `networkidle` does.
 - **`evaluateHandle` isn't supported.**
   Return a value instead.
 - **Firefox isn't supported.**
@@ -129,8 +131,8 @@ Each throws or is absent until it lands:
   the page's network events and `APIRequestContext` work.
 - **Frames:** `page.frames()`, `mainFrame()`, `frame()`;
   `frameLocator` and `contentFrame()` work.
-- **More pages:** `popup` events and `opener()`;
-  `context.newPage()` works.
+- **Context events:** `console`, `dialog`, `weberror`;
+  `page` and `close` work.
 - **Page events:** `download`, `websocket`, `worker`.
 - **Calls into the test:** `exposeFunction`,
   `exposeBinding`, `addLocatorHandler`.

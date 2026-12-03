@@ -292,8 +292,29 @@ export interface Cookie {
   readonly sameSite: "Strict" | "Lax" | "None";
 }
 
+/**
+ * A page that one of the context's pages opened, with `window.open` or a
+ * link's `target`, held before its first script runs so it can be set up
+ * as a new page is.
+ */
+export interface PopupEvent {
+  readonly page: PageDriver;
+  /** The page that opened it, when the context knows that page. */
+  readonly opener: PageDriver | null;
+  /**
+   * Lets it run; settles once its first document has committed, or it
+   * has closed.
+   */
+  resume(): Promise<void>;
+}
+
 export interface ContextDriver {
   newPage(): Promise<PageDriver>;
+  /**
+   * Hands each popup to `listener`, which resumes it, replacing the
+   * listener before; with none, a popup runs at once.
+   */
+  onPopup(listener: (popup: PopupEvent) => void): void;
   /** Every cookie in the context's jar. */
   cookies(): Promise<readonly Cookie[]>;
   addCookies(cookies: readonly Cookie[]): Promise<void>;

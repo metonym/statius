@@ -20,6 +20,7 @@ import type {
   PageDriver,
   PageEvents,
   PageListener,
+  PopupEvent,
   RouteDecision,
   RouteRequest,
   Viewport,
@@ -50,6 +51,14 @@ interface Connection {
   /** Routes a page proxy's events to `handler`, those that came early first. */
   attach(pageProxyId: string, handler: Handler): void;
   detach(pageProxyId: string): void;
+  /**
+   * Hands each popup a page of `browserContextId` opens to `adopt`, with
+   * its opener's page proxy; null stops.
+   */
+  onPopup(
+    browserContextId: string,
+    adopt: ((pageProxyId: string, openerId: string) => void) | null,
+  ): void;
   close(): Promise<void>;
 }
 
@@ -72,8 +81,12 @@ function debugging(): boolean {
 async function connect(): Promise<Connection> {
   const handlers = new Map<string, Handler>();
   const early = new Map<string, [string, JsonRecord][]>();
-  // Pages a page opened with window.open. Nothing drives them, but their
-  // targets start paused, and a paused popup would never load.
+  const adopters = new Map<
+    string,
+    (pageProxyId: string, openerId: string) => void
+  >();
+  // Popups no context took. Nothing drives them, but their targets start
+  // paused, and a paused popup would never load.
   const popups = new Set<string>();
   const running = launchWebKit((raw) => rpc.receive(raw));
   const rpc: RpcChannel = createRpcChannel(
@@ -84,8 +97,13 @@ async function connect(): Promise<Connection> {
       const pageProxyId =
         text(message, "pageProxyId") ?? text(params, "pageProxyId");
       if (pageProxyId === undefined) return;
-      if (method === "Playwright.pageProxyCreated" && text(params, "openerId"))
-        popups.add(pageProxyId);
+      const openerId = text(params, "openerId");
+      if (method === "Playwright.pageProxyCreated" && openerId) {
+        const adopt = adopters.get(text(params, "browserContextId") ?? "");
+        // Its events wait in `early` until its page attaches.
+        if (adopt) adopt(pageProxyId, openerId);
+        else popups.add(pageProxyId);
+      }
       if (popups.has(pageProxyId)) {
         resumePopup(pageProxyId, method, params);
         return;
@@ -161,6 +179,10 @@ async function connect(): Promise<Connection> {
       for (const [method, params] of queued) handler(method, params);
     },
     detach: (pageProxyId) => handlers.delete(pageProxyId),
+    onPopup(browserContextId, adopt) {
+      if (adopt) adopters.set(browserContextId, adopt);
+      else adopters.delete(browserContextId);
+    },
     async close() {
       const deadline = nowMs() + DRAIN_TIMEOUT_MS;
       while (rpc.inFlight() > 0 && nowMs() < deadline) await Bun.sleep(5);
@@ -224,8 +246,11 @@ const PERMISSION_BY_NAME: ReadonlyMap<string, string> = new Map([
 /** A page as its context sees it: the driver, and the permission calls. */
 interface ContextPage {
   readonly driver: PageDriver;
+  readonly pageProxyId: string;
   grant(origin: string, permissions: readonly string[]): Promise<void>;
   resetPermissions(): Promise<void>;
+  /** Runs a popup held before its first script, as `PopupEvent` does. */
+  resume(): Promise<void>;
 }
 
 function createContext(
@@ -236,12 +261,37 @@ function createContext(
   const pages = new Set<ContextPage>();
   // Kept so pages opened later get the grants too.
   const permissions = new Map<string, readonly string[]>();
+  let popupListener: ((popup: PopupEvent) => void) | null = null;
+  const track = (page: ContextPage): void => {
+    pages.add(page);
+    page.driver.on("detached", () => pages.delete(page));
+  };
+  connection.onPopup(browserContextId, (pageProxyId, openerId) => {
+    const opener =
+      [...pages].find((page) => page.pageProxyId === openerId)?.driver ?? null;
+    // A popup that closes as it opens fails to start; nothing waits on it.
+    createPage(connection, browserContextId, permissions, pageProxyId).then(
+      (popup) => {
+        track(popup);
+        if (popupListener)
+          popupListener({
+            page: popup.driver,
+            opener,
+            resume: () => popup.resume(),
+          });
+        else void popup.resume();
+      },
+      () => undefined,
+    );
+  });
   return {
     async newPage() {
       const page = await createPage(connection, browserContextId, permissions);
-      pages.add(page);
-      page.driver.on("detached", () => pages.delete(page));
+      track(page);
       return page.driver;
+    },
+    onPopup(listener) {
+      popupListener = listener;
     },
     async cookies() {
       const reply = await connection.browser("Playwright.getAllCookies", {
@@ -286,6 +336,7 @@ function createContext(
     },
     async dispose() {
       onDispose();
+      connection.onPopup(browserContextId, null);
       await connection
         .browser("Playwright.deleteContext", { browserContextId })
         .catch(() => undefined);
@@ -478,15 +529,23 @@ interface PendingWait {
   readonly loaderId: string | undefined;
 }
 
+// A popup's page proxy exists already, and its first target waits,
+// paused, until `resume`.
 async function createPage(
   connection: Connection,
   browserContextId: string,
   permissions: ReadonlyMap<string, readonly string[]>,
+  popupProxyId?: string,
 ): Promise<ContextPage> {
-  const reply = await connection.browser("Playwright.createPage", {
-    browserContextId,
-  });
-  const pageProxyId = requireText(reply, "pageProxyId", "createPage");
+  const pageProxyId =
+    popupProxyId ??
+    requireText(
+      await connection.browser("Playwright.createPage", { browserContextId }),
+      "pageProxyId",
+      "createPage",
+    );
+  const released =
+    popupProxyId === undefined ? null : Promise.withResolvers<void>();
   const proxy = connection.proxy(pageProxyId);
   const listeners = emptyListeners();
   const sessions = new Map<string, TargetSession>();
@@ -746,9 +805,15 @@ async function createPage(
           error instanceof Error ? error : new Error(String(error)),
         );
     }
-    // A new target waits, paused, until its state is in place.
-    if (flag(info, "isPaused"))
+    // A new target waits, paused, until its state is in place; a popup's
+    // first, until its context has set it up too.
+    if (flag(info, "isPaused")) {
+      if (released && !isProvisional) {
+        firstTarget.resolve();
+        await released.promise;
+      }
       await proxy("Target.resume", { targetId }).catch(() => undefined);
+    }
     if (!isProvisional) firstTarget.resolve();
   }
 
@@ -1495,6 +1560,11 @@ async function createPage(
 
   return {
     driver,
+    pageProxyId,
+    async resume() {
+      released?.resolve();
+      await until(() => commits > 0).catch(() => undefined);
+    },
     async grant(origin, granted) {
       await proxy("Emulation.grantPermissions", {
         origin,
