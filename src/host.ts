@@ -149,13 +149,19 @@ export function hostMode(options: HostOptions): Mode {
         current.height !== viewport.height
       )
         await page.setViewportSize(viewport);
+      // compat: the file's tests share one context here, where Playwright
+      // gives each its own, so each test sets its own extra headers.
+      await context.setExtraHTTPHeaders(use.extraHTTPHeaders ?? {});
       // Park the pointer where no fixture renders.
       await page.mouse.move(viewport.width - 1, viewport.height - 1);
       return { page, context };
     },
     async teardown(p) {
       p.removeAllListeners();
+      // What a test set on the shared page and context ends with it.
       await p.unrouteAll();
+      await context?.unrouteAll();
+      await p.setExtraHTTPHeaders({});
       // Unmount, then let exit animations end: a portalled tooltip leaves
       // the page only after its fade, and the next test would find it.
       const hosted = await p.evaluate<boolean>(SETTLE);
