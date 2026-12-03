@@ -9,7 +9,13 @@ import {
   startBackgroundInstall,
   waitForBackgroundInstall,
 } from "./background.ts";
-import { type BrowserName, browsersDirectory, webkitOs } from "./browsers.ts";
+import {
+  browserBuild,
+  type BrowserName,
+  browsersDirectory,
+  webkitOs,
+} from "./browsers.ts";
+import { cacheKey } from "./cache-key.ts";
 import {
   askDaemon,
   ensureDaemon,
@@ -25,6 +31,7 @@ const USAGE = `statius: Playwright's test API on bun test, over CDP and WebKit's
 
 Usage:
   statius install [chromium] [webkit] [--with-deps] [--background]
+                  [--cache-key]
   statius test [--browser chromium|webkit] [--base-url <url>]
                   [--serve <command>] [--workers <n>] [--daemon]
                   [bun test arguments]
@@ -34,6 +41,8 @@ install     download browser builds into the cache (STATIUS_BROWSERS
             overrides where); with no names, Chromium. --with-deps also
             installs WebKit's apt packages on Linux, through sudo.
             --background returns at once; statius test waits for it.
+            --cache-key prints a key naming the builds, OS and apt list
+            instead, for a CI cache of the browsers folder.
 test        run bun test with statius preloaded, so files importing
             @playwright/test and @axe-core/playwright run unchanged.
   --browser   chromium (default) or webkit
@@ -73,6 +82,7 @@ async function install(args: readonly string[]): Promise<number> {
     options: {
       "with-deps": { type: "boolean" },
       background: { type: "boolean" },
+      "cache-key": { type: "boolean" },
     },
     allowPositionals: true,
   });
@@ -84,6 +94,23 @@ async function install(args: readonly string[]): Promise<number> {
     );
   const platform = hostPlatform();
   if (!platform) return usageError(`no browser builds for ${process.platform}`);
+  if (values["cache-key"]) {
+    const keys = names.filter(isBrowserName).map((name) => {
+      const os = name === "webkit" ? webkitOs(platform) : null;
+      const deps =
+        values["with-deps"] === true &&
+        name === "webkit" &&
+        platform.startsWith("linux");
+      return cacheKey({
+        builds: [browserBuild(name).folder],
+        platform,
+        os,
+        apt: deps && os !== null ? (WEBKIT_APT_PACKAGES[os] ?? []) : null,
+      });
+    });
+    process.stdout.write(`${keys.join("_")}\n`);
+    return 0;
+  }
   if (values.background) {
     startBackgroundInstall(
       import.meta.path,

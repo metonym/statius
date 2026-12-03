@@ -36,10 +36,20 @@ In CI, `--background` returns at once and `statius test` waits for the
 install, so it overlaps the rest of the job's setup:
 
 ```yaml
+- id: statius
+  run: echo "key=$(bunx statius install --cache-key webkit --with-deps)" >> "$GITHUB_OUTPUT"
+- uses: actions/cache@v4
+  with:
+    path: ~/.cache/statius
+    key: statius-${{ steps.statius.outputs.key }}
 - run: bunx statius install webkit --with-deps --background
 - run: bun run build # anything else the tests need
 - run: bunx statius test --browser webkit ./e2e/
 ```
+
+`--cache-key` prints a key naming the builds, the OS and the apt list,
+so the cache restores across statius releases that keep the
+same browsers.
 
 ## What's covered
 
