@@ -115,6 +115,29 @@ Where bun test or the browsers work differently, it does what follows.
   It sets `userAgent`, `geolocation` and `testIdAttribute` per test,
   and a test without one gets the default back.
 
+## Frames
+
+- **`frameLocator` and `contentFrame()` reach same-origin iframes
+  only,** through the page's document.
+  `page.frames()`, `mainFrame()` and `frame()` reach cross-origin ones
+  too: a frame's `evaluate`, locators and actions run in its
+  own document.
+- **A frame has `evaluate`, the locators, `frameLocator`, `title`,
+  `content`, `waitForSelector`, `waitForLoadState`,
+  and of the selector shorthands `click`, `fill` and `textContent`.**
+  It has no `goto`, `setContent`, `frameElement()`, `waitForURL`,
+  `waitForFunction` or `evaluateHandle`;
+  the page emits no `frameattached`, `framenavigated`
+  or `framedetached`.
+- **A pointer action in a frame looks for the frame's iframe in its
+  parent's document,** and not inside a shadow root.
+- **Chromium's headless shell runs every frame in the page's process,**
+  cross-site ones included.
+  A Chromium that isolates sites (through `STATIUS_CHROMIUM_PATH`) runs
+  another site's frame in a process of its own,
+  which statius drives too, but that frame's own requests miss
+  `page.route` and the page's network events.
+
 ## Assertions
 
 - **`expect.extend`'s matchers run through bun:test's `expect.extend`.**
@@ -145,8 +168,6 @@ Each throws or is absent until it lands:
   the context's `request` and `response` events.
   `page.route`, `context.route`, `setExtraHTTPHeaders`,
   the page's network events and `APIRequestContext` work.
-- **Frames:** `page.frames()`, `mainFrame()`, `frame()`;
-  `frameLocator` and `contentFrame()` work.
 - **Context events:** `console`, `dialog`, `weberror`;
   `page` and `close` work.
 - **Page events:** `download`, `websocket`, `worker`.

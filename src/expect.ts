@@ -400,7 +400,7 @@ async function runLocatorMatcher(
     const deadline = nowMs() + timeoutMs;
     await poll(
       async () => {
-        const reply = await target.pageRef.engine<unknown>(
+        const reply = await target.frameRef.engine<unknown>(
           "assertUntil",
           target.steps,
           target.description,

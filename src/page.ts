@@ -23,6 +23,7 @@ import type {
   DialogEvent,
   FileChooserEvent,
   FilePayload,
+  FrameInfo,
   Geolocation,
   HttpCredentials,
   MediaState,
@@ -424,6 +425,8 @@ export class Page {
   private tracking = false;
   private scriptsEnabled = true;
   private motionRate = 1;
+  private readonly main: Frame;
+  private readonly childFrameObjects = new Map<string, Frame>();
 
   /** Replaced by a host page that remounts instead of navigating. */
   goto: (url: string, options?: NavigateOptions) => Promise<null> = (
@@ -446,6 +449,7 @@ export class Page {
     this.owner = owner;
     this.contextRef = context;
     this.openerPage = opener;
+    this.main = new Frame(this, null);
     const input = createInput(driver);
     this.keyboard = input.keyboard;
     this.mouse = input.mouse;
@@ -550,6 +554,79 @@ export class Page {
   opener(): Promise<Page | null> {
     const opener = this.openerPage;
     return Promise.resolve(opener && !opener.isClosed() ? opener : null);
+  }
+
+  mainFrame(): Frame {
+    return this.main;
+  }
+
+  /** The attached frames, the main frame first, each after its parent. */
+  frames(): Frame[] {
+    const infos = this.closed ? [] : this.driver.frames();
+    const attached = new Set(infos.map((info) => info.id));
+    for (const id of this.childFrameObjects.keys())
+      if (!attached.has(id)) this.childFrameObjects.delete(id);
+    return infos.map((info) => this.frameOf(info));
+  }
+
+  /**
+   * The first frame with this name, or matching `name` and `url`: a glob
+   * resolved against the base URL, a RegExp, or a predicate.
+   */
+  frame(
+    selector:
+      | string
+      | {
+          readonly name?: string;
+          readonly url?: string | RegExp | ((url: URL) => boolean);
+        },
+  ): Frame | null {
+    const { name, url } =
+      typeof selector === "string"
+        ? { name: selector, url: undefined }
+        : selector;
+    const urlMatches = url === undefined ? null : this.frameUrlMatcher(url);
+    return (
+      this.frames().find(
+        (frame) =>
+          (name === undefined || frame.name() === name) &&
+          (urlMatches === null || urlMatches(frame.url())),
+      ) ?? null
+    );
+  }
+
+  /** statius: the page engine's source, for a frame that lacks it. */
+  engineSource(): Promise<string> {
+    return this.owner.engineSource;
+  }
+
+  /** statius: the Frame for a frame the driver reports. */
+  frameOf(info: FrameInfo): Frame {
+    if (info.parentId === null) return this.main;
+    let frame = this.childFrameObjects.get(info.id);
+    if (!frame) {
+      frame = new Frame(this, info.id);
+      this.childFrameObjects.set(info.id, frame);
+    }
+    return frame;
+  }
+
+  // compat: Playwright's frame URL match, whose predicate takes a URL.
+  private frameUrlMatcher(
+    match: string | RegExp | ((url: URL) => boolean),
+  ): (url: string) => boolean {
+    if (typeof match === "function")
+      return (url) => {
+        const parsed = URL.parse(url);
+        return parsed !== null && match(parsed);
+      };
+    const { baseUrl } = this.owner;
+    const glob =
+      typeof match === "string" && baseUrl && !match.startsWith("*")
+        ? (URL.parse(match, baseUrl)?.href ?? match)
+        : match;
+    const pattern = toUrlPattern(glob);
+    return (url) => pattern.test(url);
   }
 
   /** statius: the context reports a popup this page opened through it. */
@@ -1111,32 +1188,32 @@ export class Page {
   }
 
   locator(selector: string, options?: FilterOptions): Locator {
-    return new Locator(this, []).locator(selector, options);
+    return new Locator(this.main, []).locator(selector, options);
   }
   getByTestId(id: string | RegExp): Locator {
-    return new Locator(this, []).getByTestId(id);
+    return new Locator(this.main, []).getByTestId(id);
   }
   getByRole(role: string, options?: RoleOptions): Locator {
-    return new Locator(this, []).getByRole(role, options);
+    return new Locator(this.main, []).getByRole(role, options);
   }
   getByText(text: string | RegExp, options?: TextOptions): Locator {
-    return new Locator(this, []).getByText(text, options);
+    return new Locator(this.main, []).getByText(text, options);
   }
   getByLabel(text: string | RegExp, options?: TextOptions): Locator {
-    return new Locator(this, []).getByLabel(text, options);
+    return new Locator(this.main, []).getByLabel(text, options);
   }
   getByPlaceholder(text: string | RegExp, options?: TextOptions): Locator {
-    return new Locator(this, []).getByPlaceholder(text, options);
+    return new Locator(this.main, []).getByPlaceholder(text, options);
   }
   getByAltText(text: string | RegExp, options?: TextOptions): Locator {
-    return new Locator(this, []).getByAltText(text, options);
+    return new Locator(this.main, []).getByAltText(text, options);
   }
   getByTitle(text: string | RegExp, options?: TextOptions): Locator {
-    return new Locator(this, []).getByTitle(text, options);
+    return new Locator(this.main, []).getByTitle(text, options);
   }
   frameLocator(selector: string): FrameLocator {
     return new FrameLocator(
-      this,
+      this.main,
       [{ kind: "frame", selector }],
       `frameLocator('${selector}')`,
     );
@@ -1411,11 +1488,14 @@ export interface OptionChoice {
 // eslint-disable-next-line no-restricted-syntax -- Playwright's Locator is a class users chain and `expect` checks by identity
 export class Locator {
   readonly pageRef: Page;
+  /** statius: the frame whose document the locator resolves in. */
+  readonly frameRef: Frame;
   readonly steps: readonly Step[];
   readonly description: string;
 
-  constructor(page: Page, steps: readonly Step[], description = "locator") {
-    this.pageRef = page;
+  constructor(frame: Frame, steps: readonly Step[], description = "locator") {
+    this.pageRef = frame.page();
+    this.frameRef = frame;
     this.steps = steps;
     this.description = description;
   }
@@ -1431,7 +1511,7 @@ export class Locator {
   private with(step: Step, description: string): Locator {
     const prefix = this.steps.length ? `${this.description}.` : "";
     return new Locator(
-      this.pageRef,
+      this.frameRef,
       [...this.steps, step],
       `${prefix}${description}`,
     );
@@ -1442,7 +1522,7 @@ export class Locator {
       typeof selector === "string"
         ? this.with({ kind: "css", selector }, `locator('${selector}')`)
         : new Locator(
-            this.pageRef,
+            this.frameRef,
             [...this.steps, ...selector.steps],
             `${this.description}.locator(${selector.description})`,
           );
@@ -1540,14 +1620,14 @@ export class Locator {
   }
   contentFrame(): FrameLocator {
     return new FrameLocator(
-      this.pageRef,
+      this.frameRef,
       [...this.steps, { kind: "frame" }],
       `${this.description}.contentFrame()`,
     );
   }
   frameLocator(selector: string): FrameLocator {
     return new FrameLocator(
-      this.pageRef,
+      this.frameRef,
       [...this.steps, { kind: "frame", selector }],
       `${this.description}.frameLocator('${selector}')`,
     );
@@ -1565,7 +1645,7 @@ export class Locator {
     let value: unknown;
     await poll(
       async () => {
-        const reply = await this.pageRef.driver.call(WITH_ELEMENT(fnSource), [
+        const reply = await this.frameRef.call(WITH_ELEMENT(fnSource), [
           this.steps,
           this.description,
           arg,
@@ -1594,7 +1674,7 @@ export class Locator {
     fn: (elements: E[], arg: A) => R,
     arg?: A,
   ): Promise<Awaited<R>> {
-    const value = await this.pageRef.driver.call(
+    const value = await this.frameRef.call(
       WITH_ELEMENTS(toFunctionSource(fn)),
       [this.steps, arg],
     );
@@ -1602,7 +1682,7 @@ export class Locator {
   }
 
   async count(): Promise<number> {
-    const value = await this.pageRef.driver.call(
+    const value = await this.frameRef.call(
       "function (steps) { return window.__statius.resolve(steps).length; }",
       [this.steps],
     );
@@ -1658,7 +1738,13 @@ export class Locator {
     const width = number(box, "width");
     const height = number(box, "height");
     if (x === undefined || y === undefined) return null;
-    return { x, y, width: width ?? 0, height: height ?? 0 };
+    const offset = await this.frameRef.offset();
+    return {
+      x: x + offset.x,
+      y: y + offset.y,
+      width: width ?? 0,
+      height: height ?? 0,
+    };
   }
   async ariaSnapshot(options: TimeoutOptions = {}): Promise<string> {
     return String(
@@ -1698,7 +1784,7 @@ export class Locator {
   }
   async isVisible(): Promise<boolean> {
     return (
-      (await this.pageRef.driver.call(
+      (await this.frameRef.call(
         "function (steps, desc) { const el = window.__statius.resolveOne(steps, desc); return !!el && window.__statius.isVisible(el); }",
         [this.steps, this.description],
       )) === true
@@ -1714,7 +1800,7 @@ export class Locator {
     const state = options.state ?? "visible";
     await poll(
       async () => {
-        const reply = await this.pageRef.driver.call(
+        const reply = await this.frameRef.call(
           "function (steps) { const all = window.__statius.resolve(steps); return { n: all.length, visible: all.length === 1 && window.__statius.isVisible(all[0]) }; }",
           [this.steps],
         );
@@ -1746,7 +1832,7 @@ export class Locator {
     const deadline = nowMs() + timeoutMs;
     await poll(
       async () => {
-        const reply = await this.pageRef.engine<unknown>(
+        const reply = await this.frameRef.engine<unknown>(
           "actionPointUntil",
           this.steps,
           this.description,
@@ -1778,7 +1864,8 @@ export class Locator {
       `waiting for ${this.description} to be actionable`,
     );
     if (!point) throw new Error(`${this.description}: no action point`);
-    return point;
+    const offset = await this.frameRef.offset();
+    return { x: point.x + offset.x, y: point.y + offset.y };
   }
 
   async click(options: ClickOptions = {}): Promise<void> {
@@ -1861,7 +1948,7 @@ export class Locator {
     if (mode === "set") return;
     if (value) await this.pageRef.keyboard.insertText(value);
     else
-      await this.pageRef.driver.call(
+      await this.frameRef.call(
         "function () { document.execCommand('delete'); }",
         [],
       );
@@ -1947,14 +2034,20 @@ export class Locator {
 // eslint-disable-next-line no-restricted-syntax -- Playwright's FrameLocator is a class users chain
 export class FrameLocator {
   private readonly root: Locator;
-  constructor(page: Page, steps: readonly Step[], description: string) {
-    this.root = new Locator(page, steps, description);
+  constructor(frame: Frame, steps: readonly Step[], description: string) {
+    this.root = new Locator(frame, steps, description);
   }
   owner(): Locator {
+    const steps = this.root.steps.slice(0, -1);
+    const last = this.root.steps.at(-1);
+    // A `frameLocator(selector)`'s iframe is what the selector picks; a
+    // `contentFrame()`'s is the elements before it.
+    if (last?.kind === "frame" && last.selector !== undefined)
+      steps.push({ kind: "css", selector: last.selector });
     return new Locator(
-      this.root.pageRef,
-      this.root.steps.slice(0, -1),
-      this.root.description,
+      this.root.frameRef,
+      steps,
+      `${this.root.description}.owner()`,
     );
   }
   locator(selector: string | Locator, options?: FilterOptions): Locator {
@@ -1974,5 +2067,237 @@ export class FrameLocator {
   }
   frameLocator(selector: string): FrameLocator {
     return this.root.frameLocator(selector);
+  }
+}
+
+// A cross-origin parent hides its iframes but not its window's frame
+// list, so the child finds itself there by index.
+const FRAME_INDEX = `function () {
+  const parent = window.parent;
+  for (let i = 0; i < parent.length; i++) if (parent[i] === window) return i;
+  return -1;
+}`;
+
+// Input goes to the page's viewport, so a frame's point gains where its
+// iframe's content box sits in the parent.
+const FRAME_BOX = `function (index) {
+  const child = window[index];
+  for (const el of document.querySelectorAll("iframe, frame")) {
+    if (el.contentWindow !== child) continue;
+    const box = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return {
+      x: box.x + el.clientLeft + parseFloat(style.paddingLeft),
+      y: box.y + el.clientTop + parseFloat(style.paddingTop),
+    };
+  }
+  return null;
+}`;
+
+const ENGINE_MISSING = "__statiusEngineMissing";
+
+// Runs a call only once the document has the page engine: a frame's
+// document can start before its init scripts reach it.
+const WITH_ENGINE = (fnSource: string): string =>
+  `function (...args) { if (typeof window.__statius !== "object") return "${ENGINE_MISSING}"; return (${fnSource}).apply(this, args); }`;
+
+/**
+ * Playwright's `Frame`: the page's main frame, or an iframe's,
+ * cross-origin ones included. Each call runs in the document the frame
+ * shows then.
+ */
+// eslint-disable-next-line no-restricted-syntax -- Playwright's Frame is a class users chain and compare by identity
+export class Frame {
+  private readonly pageRef: Page;
+  /** The driver's id; null for the main frame, which follows the page. */
+  private readonly id: string | null;
+  private last: FrameInfo | null = null;
+
+  constructor(page: Page, id: string | null) {
+    this.pageRef = page;
+    this.id = id;
+  }
+
+  page(): Page {
+    return this.pageRef;
+  }
+
+  private info(): FrameInfo | null {
+    if (this.pageRef.isClosed()) return null;
+    const infos = this.pageRef.driver.frames();
+    const info =
+      infos.find((frame) =>
+        this.id === null ? frame.parentId === null : frame.id === this.id,
+      ) ?? null;
+    if (info) this.last = info;
+    return info;
+  }
+
+  name(): string {
+    return (this.info() ?? this.last)?.name ?? "";
+  }
+
+  url(): string {
+    if (this.id === null) return this.pageRef.url();
+    return (this.info() ?? this.last)?.url ?? "";
+  }
+
+  isDetached(): boolean {
+    return this.info() === null;
+  }
+
+  parentFrame(): Frame | null {
+    const info = this.info();
+    if (!info || info.parentId === null) return null;
+    const parent = this.pageRef.driver
+      .frames()
+      .find((frame) => frame.id === info.parentId);
+    return parent ? this.pageRef.frameOf(parent) : null;
+  }
+
+  childFrames(): Frame[] {
+    const info = this.info();
+    if (!info) return [];
+    return this.pageRef.driver
+      .frames()
+      .filter((frame) => frame.parentId === info.id)
+      .map((frame) => this.pageRef.frameOf(frame));
+  }
+
+  /** statius: runs `functionSource` in the frame's document. */
+  async call(
+    functionSource: string,
+    args: readonly unknown[],
+  ): Promise<unknown> {
+    const { id } = this;
+    if (id === null) return this.pageRef.driver.call(functionSource, args);
+    const driver = this.pageRef.driver;
+    const wrapped = WITH_ENGINE(functionSource);
+    const reply = await driver.callInFrame(id, wrapped, args);
+    if (reply !== ENGINE_MISSING) return reply;
+    await driver.callInFrame(id, EVAL_SOURCE, [
+      await this.pageRef.engineSource(),
+    ]);
+    return driver.callInFrame(id, functionSource, args);
+  }
+
+  /** statius: calls the page engine's `name` in the frame's document. */
+  async engine<T>(name: string, ...args: readonly unknown[]): Promise<T> {
+    return fromPage<T>(await this.call(ENGINE_CALL, [name, ...args]));
+  }
+
+  /**
+   * statius: where the frame's viewport sits in the page's, which the
+   * pointer events need.
+   */
+  async offset(): Promise<{ readonly x: number; readonly y: number }> {
+    if (this.id === null) return { x: 0, y: 0 };
+    const parent = this.parentFrame();
+    if (!parent) throw new Error("the frame has been detached");
+    const index = await this.call(FRAME_INDEX, []);
+    const box = await parent.call(FRAME_BOX, [index]);
+    const x = number(box, "x");
+    const y = number(box, "y");
+    if (x === undefined || y === undefined)
+      throw new Error("the frame's iframe is not in its parent");
+    const above = await parent.offset();
+    return { x: above.x + x, y: above.y + y };
+  }
+
+  async evaluate<R, A = undefined>(
+    fn: ((arg: A) => R) | string,
+    arg?: A,
+  ): Promise<Awaited<R>> {
+    if (typeof fn === "string")
+      return fromPage<Awaited<R>>(await this.call(EVAL_SOURCE, [fn]));
+    const value = await this.call(
+      `function (arg) { return Promise.resolve((${toFunctionSource(fn)})(arg)).then(${SERIALIZE}); }`,
+      [arg],
+    );
+    return fromPage<Awaited<R>>(deserialize(value));
+  }
+
+  async title(): Promise<string> {
+    return String(
+      await this.call("function () { return document.title; }", []),
+    );
+  }
+
+  async content(): Promise<string> {
+    return String(
+      await this.call(
+        "function () { return document.documentElement.outerHTML; }",
+        [],
+      ),
+    );
+  }
+
+  async waitForLoadState(
+    state: "load" | "domcontentloaded" | "networkidle" = "load",
+    options: TimeoutOptions = {},
+  ): Promise<void> {
+    // compat: "networkidle" waits for load, as the page's does.
+    await poll(
+      async () =>
+        (await this.call(LOAD_STATE, [
+          state === "domcontentloaded" ? "interactive" : "complete",
+        ])) === true,
+      options.timeout ?? ACTION_TIMEOUT_MS,
+      `waitForLoadState("${state}")`,
+    );
+  }
+
+  async waitForSelector(
+    selector: string,
+    options: TimeoutOptions & { readonly state?: WaitState } = {},
+  ): Promise<null> {
+    await this.locator(selector).waitFor({
+      state: options.state ?? "visible",
+      ...(options.timeout === undefined ? {} : { timeout: options.timeout }),
+    });
+    return null;
+  }
+
+  locator(selector: string, options?: FilterOptions): Locator {
+    return new Locator(this, []).locator(selector, options);
+  }
+  getByTestId(id: string | RegExp): Locator {
+    return new Locator(this, []).getByTestId(id);
+  }
+  getByRole(role: string, options?: RoleOptions): Locator {
+    return new Locator(this, []).getByRole(role, options);
+  }
+  getByText(text: string | RegExp, options?: TextOptions): Locator {
+    return new Locator(this, []).getByText(text, options);
+  }
+  getByLabel(text: string | RegExp, options?: TextOptions): Locator {
+    return new Locator(this, []).getByLabel(text, options);
+  }
+  getByPlaceholder(text: string | RegExp, options?: TextOptions): Locator {
+    return new Locator(this, []).getByPlaceholder(text, options);
+  }
+  getByAltText(text: string | RegExp, options?: TextOptions): Locator {
+    return new Locator(this, []).getByAltText(text, options);
+  }
+  getByTitle(text: string | RegExp, options?: TextOptions): Locator {
+    return new Locator(this, []).getByTitle(text, options);
+  }
+  frameLocator(selector: string): FrameLocator {
+    return new FrameLocator(
+      this,
+      [{ kind: "frame", selector }],
+      `frameLocator('${selector}')`,
+    );
+  }
+
+  // Selector shorthands act on the first match, as Playwright's do.
+  click(selector: string, options?: ClickOptions): Promise<void> {
+    return this.locator(selector).first().click(options);
+  }
+  fill(selector: string, value: string): Promise<void> {
+    return this.locator(selector).first().fill(value);
+  }
+  textContent(selector: string): Promise<string | null> {
+    return this.locator(selector).first().textContent();
   }
 }

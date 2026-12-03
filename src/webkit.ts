@@ -14,6 +14,7 @@ import type {
   ContextDriver,
   DialogEvent,
   FilePayload,
+  FrameInfo,
   KeyInput,
   MediaState,
   MouseInput,
@@ -69,6 +70,11 @@ const LAUNCH_TIMEOUT_MS = 30_000;
 const CONTEXT_DESTROYED =
   "Execution context was destroyed, most likely because of a navigation";
 const PAGE_CLOSED = "the page has been closed";
+const FRAME_DETACHED = "the frame has been detached";
+// A frame call can land between a navigation's commit and its new
+// document's context; past this, the call fails instead of hanging the
+// poll that made it.
+const CONTEXT_WAIT_MS = 10_000;
 
 // compat: Playwright reports its WebKit as this Safari, on every platform.
 const USER_AGENT =
@@ -507,6 +513,20 @@ interface TargetSession {
   readonly rpc: RpcChannel;
   readonly send: Send;
   mainFrameId: string;
+  /** Every frame of the target's page, by id: WebKit's are in-process. */
+  readonly frames: Map<string, TargetFrame>;
+}
+
+interface TargetFrame {
+  readonly id: string;
+  readonly parentId: string | null;
+  name: string;
+  url: string;
+  /** The document's normal-world execution context, once it has one. */
+  context: number | null;
+  global: Promise<string> | null;
+  /** Rejects once the document goes, since WebKit never answers then. */
+  gone: Deferred;
 }
 
 interface Deferred {
@@ -550,6 +570,7 @@ async function createPage(
   const listeners = emptyListeners();
   const sessions = new Map<string, TargetSession>();
   const waits = new Set<PendingWait>();
+  const contextWaits = new Set<() => boolean>();
   const failedLoads = new Map<string, string>();
   const initScripts = new Map<string, string>();
   const bindings = new Map<string, (payload: string) => void>();
@@ -670,6 +691,7 @@ async function createPage(
       rpc,
       send: (method, params = {}) => rpc.send({ method, params }),
       mainFrameId: "",
+      frames: new Map(),
     };
     return session;
   }
@@ -746,7 +768,9 @@ async function createPage(
       session.send("Page.enable"),
       session.send("Page.getResourceTree"),
     ]);
-    const frame = record(record(tree, "frameTree"), "frame");
+    const frameTree = record(tree, "frameTree");
+    addFrameTree(session, frameTree, null);
+    const frame = record(frameTree, "frame");
     session.mainFrameId = text(frame, "id") ?? "";
     if (session === current && !documentSession) {
       documentSession = session;
@@ -829,6 +853,7 @@ async function createPage(
     sessions.clear();
     current = provisional = null;
     invalidateGlobal();
+    for (const check of contextWaits) check();
     for (const wait of waits) wait.reject(new Error(PAGE_CLOSED));
     waits.clear();
     firstTarget.reject(new Error(PAGE_CLOSED));
@@ -861,6 +886,10 @@ async function createPage(
         sessions.delete(targetId);
         // Calls still in flight there retry on the page's new target.
         session.rpc.fail(CONTEXT_DESTROYED);
+        for (const frame of session.frames.values())
+          leaveDocument(frame, FRAME_DETACHED);
+        session.frames.clear();
+        for (const check of contextWaits) check();
         if (provisional === session) provisional = null;
         if (current === session) {
           current = null;
@@ -898,8 +927,14 @@ async function createPage(
     params: JsonRecord,
   ): void {
     switch (method) {
+      case "Page.frameAttached":
+      case "Page.frameDetached":
+      case "Runtime.executionContextCreated":
+        trackFrame(session, method, params);
+        return;
       case "Page.frameNavigated": {
         const frame = record(params, "frame");
+        trackFrame(session, method, params);
         if (text(frame, "parentId") !== undefined) return;
         session.mainFrameId = text(frame, "id") ?? session.mainFrameId;
         commits += 1;
@@ -912,6 +947,7 @@ async function createPage(
         return;
       }
       case "Page.navigatedWithinDocument":
+        trackFrame(session, method, params);
         if (text(params, "frameId") === session.mainFrameId) {
           currentUrl = text(params, "url") ?? currentUrl;
           emit("url", currentUrl);
@@ -979,6 +1015,207 @@ async function createPage(
         return;
       default:
         return;
+    }
+  }
+
+  function newFrame(id: string, parentId: string | null): TargetFrame {
+    return {
+      id,
+      parentId,
+      name: "",
+      url: "",
+      context: null,
+      global: null,
+      gone: deferredRejection(),
+    };
+  }
+
+  function addFrameTree(
+    session: TargetSession,
+    node: JsonRecord,
+    parentId: string | null,
+  ): void {
+    const payload = record(node, "frame");
+    const id = text(payload, "id") ?? "";
+    const frame = session.frames.get(id) ?? newFrame(id, parentId);
+    frame.name = text(payload, "name") ?? "";
+    frame.url = text(payload, "url") ?? "";
+    session.frames.set(id, frame);
+    for (const child of list(node, "childFrames"))
+      if (isRecord(child)) addFrameTree(session, child, id);
+  }
+
+  function leaveDocument(frame: TargetFrame, reason: string): void {
+    frame.context = null;
+    frame.global = null;
+    frame.gone.reject(new Error(reason));
+    frame.gone = deferredRejection();
+  }
+
+  function removeFrame(session: TargetSession, id: string): void {
+    const frame = session.frames.get(id);
+    if (!frame) return;
+    session.frames.delete(id);
+    leaveDocument(frame, FRAME_DETACHED);
+    for (const child of [...session.frames.values()])
+      if (child.parentId === id) removeFrame(session, child.id);
+  }
+
+  function trackFrame(
+    session: TargetSession,
+    method: string,
+    params: JsonRecord,
+  ): void {
+    switch (method) {
+      case "Page.frameAttached": {
+        const id = text(params, "frameId") ?? "";
+        if (!session.frames.has(id))
+          session.frames.set(
+            id,
+            newFrame(id, text(params, "parentFrameId") ?? null),
+          );
+        break;
+      }
+      case "Page.frameNavigated": {
+        const payload = record(params, "frame");
+        const id = text(payload, "id") ?? "";
+        let frame = session.frames.get(id);
+        if (!frame) {
+          frame = newFrame(id, text(payload, "parentId") ?? null);
+          session.frames.set(id, frame);
+        } else leaveDocument(frame, CONTEXT_DESTROYED);
+        frame.name = text(payload, "name") ?? "";
+        frame.url = text(payload, "url") ?? "";
+        break;
+      }
+      case "Page.navigatedWithinDocument": {
+        const frame = session.frames.get(text(params, "frameId") ?? "");
+        if (frame) frame.url = text(params, "url") ?? frame.url;
+        break;
+      }
+      case "Page.frameDetached":
+        removeFrame(session, text(params, "frameId") ?? "");
+        break;
+      case "Runtime.executionContextCreated": {
+        const context = record(params, "context");
+        const frame = session.frames.get(text(context, "frameId") ?? "");
+        if (!frame || text(context, "type") !== "normal") break;
+        frame.context = number(context, "id") ?? null;
+        frame.global = null;
+        break;
+      }
+      default:
+        return;
+    }
+    for (const check of contextWaits) check();
+  }
+
+  function frameList(): FrameInfo[] {
+    const result: FrameInfo[] = [];
+    const session = current;
+    if (closed || !session) return result;
+    const visit = (frame: TargetFrame, parentId: string | null): void => {
+      result.push({
+        id: frame.id,
+        parentId,
+        name: frame.name,
+        url: parentId === null ? currentUrl : frame.url,
+      });
+      for (const child of session.frames.values())
+        if (child.parentId === frame.id) visit(child, frame.id);
+    };
+    const main = session.frames.get(session.mainFrameId);
+    if (main) visit(main, null);
+    return result;
+  }
+
+  // A call that lands between a navigation's commit and the new
+  // document's start has no context to run in yet, so it waits for one.
+  function frameContext(
+    session: TargetSession,
+    frameId: string,
+  ): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const check = (): boolean => {
+        const frame = session.frames.get(frameId);
+        const context = frame ? frame.context : null;
+        if (frame && context === null && !closed) return false;
+        contextWaits.delete(check);
+        clearTimeout(timer);
+        if (context === null) reject(new Error(FRAME_DETACHED));
+        else resolve(context);
+        return true;
+      };
+      const timer = setTimeout(() => {
+        contextWaits.delete(check);
+        reject(new Error("the frame's document has not started"));
+      }, CONTEXT_WAIT_MS);
+      contextWaits.add(check);
+      check();
+    });
+  }
+
+  function frameGlobal(
+    session: TargetSession,
+    frame: TargetFrame,
+  ): Promise<string> {
+    if (frame.global) return frame.global;
+    const pending = frameContext(session, frame.id)
+      .then((contextId) =>
+        session.send("Runtime.evaluate", {
+          expression: "globalThis",
+          contextId,
+        }),
+      )
+      .then((reply) =>
+        requireText(record(reply, "result"), "objectId", "globalThis"),
+      );
+    // A failed lookup mustn't stick: the next call looks again.
+    pending.catch(() => {
+      if (frame.global === pending) frame.global = null;
+    });
+    frame.global = pending;
+    return pending;
+  }
+
+  async function callInFrame(
+    frameId: string,
+    functionSource: string,
+    args: readonly unknown[],
+  ): Promise<unknown> {
+    const session = currentSession();
+    if (frameId === session.mainFrameId) return call(functionSource, args);
+    for (let attempt = 0; ; attempt += 1) {
+      const frame = session.frames.get(frameId);
+      if (!frame) throw new Error(FRAME_DETACHED);
+      const gone = frame.gone.promise;
+      let reply: JsonRecord;
+      try {
+        const objectId = await Promise.race([
+          frameGlobal(session, frame),
+          gone,
+        ]);
+        reply = await Promise.race([
+          session.send("Runtime.callFunctionOn", {
+            functionDeclaration: functionSource,
+            objectId,
+            arguments: args.map((value) =>
+              value === undefined ? {} : { value },
+            ),
+            awaitPromise: true,
+            returnByValue: true,
+            emulateUserGesture: true,
+          }),
+          gone,
+        ]);
+      } catch (error) {
+        // A navigation released the old document's globalThis.
+        if (attempt > 0 || closed || !STALE_OBJECT.test(String(error)))
+          throw error;
+        frame.global = null;
+        continue;
+      }
+      return callResult(reply);
     }
   }
 
@@ -1249,6 +1486,10 @@ async function createPage(
       globalObject = null;
       reply = await callOnce(functionSource, args);
     }
+    return callResult(reply);
+  }
+
+  function callResult(reply: JsonRecord): unknown {
     const result = record(reply, "result");
     if (reply.wasThrown === true) {
       const message = text(result, "description") ?? "the page threw";
@@ -1272,6 +1513,8 @@ async function createPage(
   const driver: PageDriver = {
     protocol: null,
     call,
+    frames: frameList,
+    callInFrame,
     async navigate(url, waitUntil: WaitUntil) {
       const before = commits;
       const navigation = await connection.browser("Playwright.navigate", {

@@ -63,6 +63,7 @@ export {
   type FileInput,
   type FilePayloadInput,
   type FilterOptions,
+  Frame,
   FrameLocator,
   Locator,
   type Modifier,

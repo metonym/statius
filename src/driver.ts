@@ -213,6 +213,15 @@ export interface HttpCredentials {
   readonly origin?: string;
 }
 
+/** A frame of the page, as it last committed a document. */
+export interface FrameInfo {
+  readonly id: string;
+  /** null for the main frame. */
+  readonly parentId: string | null;
+  readonly name: string;
+  readonly url: string;
+}
+
 export interface PageDriver {
   /** The raw protocol session: CDP on Chromium, none on WebKit. */
   readonly protocol: ProtocolSession | null;
@@ -221,6 +230,20 @@ export interface PageDriver {
    * arguments, awaits a returned promise, and returns its JSON value.
    */
   call(functionSource: string, args: readonly unknown[]): Promise<unknown>;
+  /**
+   * The page's attached frames, the main frame first, each after its
+   * parent; cross-origin ones included.
+   */
+  frames(): readonly FrameInfo[];
+  /**
+   * Runs `functionSource` as `call` does, in the document frame `frameId`
+   * shows; once it has detached, rejects.
+   */
+  callInFrame(
+    frameId: string,
+    functionSource: string,
+    args: readonly unknown[],
+  ): Promise<unknown>;
   navigate(url: string, waitUntil: WaitUntil): Promise<void>;
   reload(): Promise<void>;
   /** The main frame's URL, same-document changes included. */

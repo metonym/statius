@@ -33,6 +33,7 @@ export {
   type ConsoleMessage,
   type Dialog,
   type FileChooser,
+  type Frame,
   type FrameLocator,
   type Locator,
   type Page,

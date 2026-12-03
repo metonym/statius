@@ -29,6 +29,7 @@ import type {
   ContextDriver,
   DialogEvent,
   FilePayload,
+  FrameInfo,
   HttpCredentials,
   KeptPage,
   KeyInput,
@@ -75,6 +76,19 @@ interface Connection {
 const LEADING_ERROR_NAME = /^\w*Error: /;
 const STALE_OBJECT = /context|object/i;
 const DRAIN_TIMEOUT_MS = 2_000;
+const FRAME_DETACHED = "the frame has been detached";
+// A frame call can land between a navigation's commit and its new
+// document's context; past this, the call fails instead of hanging the
+// poll that made it.
+const CONTEXT_WAIT_MS = 10_000;
+// compat: out-of-process iframes, each on its own session, as Playwright
+// attaches them; the browser-wide auto-attach reports pages only.
+const ATTACH_FRAMES = {
+  autoAttach: true,
+  waitForDebuggerOnStart: true,
+  flatten: true,
+  filter: [{ type: "iframe" }],
+};
 
 async function connect(running: RunningChromium): Promise<Connection> {
   const socket = new WebSocket(running.url);
@@ -530,6 +544,21 @@ async function attachPage(
   return (await openPage(connection, targetId, sessionId)).driver;
 }
 
+interface FrameSession {
+  readonly id: string;
+  readonly send: Send;
+}
+
+interface FrameState {
+  readonly id: string;
+  readonly parentId: string | null;
+  name: string;
+  url: string;
+  session: FrameSession;
+  /** The document's default execution context, once it has one. */
+  context: number | null;
+}
+
 interface OpenedPage {
   readonly driver: PageDriver;
   /** Runs a held target, as `PopupEvent` does. */
@@ -590,6 +619,7 @@ async function openPage(
     }
     for (const listener of protocolListeners.get(method) ?? [])
       listener(params);
+    trackFrame(mainSession, method, params);
     handleEvent(method, params);
   });
 
@@ -615,6 +645,211 @@ async function openPage(
   const initScripts = new Map<string, Promise<string>>();
   let nextScriptId = 0;
   const bindings = new Map<string, (payload: string) => void>();
+  // An out-of-process frame starts without the page's init scripts, so
+  // each gets them when it attaches, and keeps its own identifiers.
+  const initSources = new Map<string, string>();
+  const frameScripts = new Map<FrameSession, Map<string, Promise<string>>>();
+
+  // invariant: a frame's calls go to the session that runs its
+  // document, which changes when it navigates to another site.
+  const mainSession: FrameSession = { id: sessionId, send: direct };
+  const frames = new Map<string, FrameState>();
+  const contextWaits = new Set<() => boolean>();
+
+  function settleContexts(): void {
+    for (const check of contextWaits) check();
+  }
+
+  function removeFrame(id: string): void {
+    if (!frames.delete(id)) return;
+    for (const frame of [...frames.values()])
+      if (frame.parentId === id) removeFrame(frame.id);
+  }
+
+  function trackFrame(
+    session: FrameSession,
+    method: string,
+    params: JsonRecord,
+  ): void {
+    switch (method) {
+      case "Page.frameAttached": {
+        const id = text(params, "frameId") ?? "";
+        const existing = frames.get(id);
+        // An out-of-process frame that comes back into this process.
+        if (existing) existing.session = session;
+        else
+          frames.set(id, {
+            id,
+            parentId: text(params, "parentFrameId") ?? null,
+            name: "",
+            url: "",
+            session,
+            context: null,
+          });
+        break;
+      }
+      case "Page.frameNavigated": {
+        const payload = record(params, "frame");
+        const id = text(payload, "id") ?? "";
+        let frame = frames.get(id);
+        if (!frame) {
+          frame = {
+            id,
+            parentId: text(payload, "parentId") ?? null,
+            name: "",
+            url: "",
+            session,
+            context: null,
+          };
+          frames.set(id, frame);
+        }
+        frame.name = text(payload, "name") ?? "";
+        frame.url =
+          (text(payload, "url") ?? "") + (text(payload, "urlFragment") ?? "");
+        break;
+      }
+      case "Page.navigatedWithinDocument": {
+        const frame = frames.get(text(params, "frameId") ?? "");
+        if (frame) frame.url = text(params, "url") ?? frame.url;
+        break;
+      }
+      case "Page.frameDetached":
+        // A swap moves the frame to its own process, which attaches next.
+        if (text(params, "reason") !== "swap")
+          removeFrame(text(params, "frameId") ?? "");
+        break;
+      case "Runtime.executionContextCreated": {
+        const context = record(params, "context");
+        const aux = record(context, "auxData");
+        const frame = frames.get(text(aux, "frameId") ?? "");
+        if (!frame || aux.isDefault !== true) break;
+        frame.session = session;
+        frame.context = number(context, "id") ?? null;
+        break;
+      }
+      case "Runtime.executionContextDestroyed": {
+        const id = number(params, "executionContextId");
+        for (const frame of frames.values())
+          if (frame.session === session && frame.context === id)
+            frame.context = null;
+        break;
+      }
+      case "Runtime.executionContextsCleared":
+        for (const frame of frames.values())
+          if (frame.session === session) frame.context = null;
+        break;
+      case "Target.attachedToTarget":
+        attachFrame(session, params);
+        break;
+      default:
+        return;
+    }
+    settleContexts();
+  }
+
+  function attachFrame(parent: FrameSession, params: JsonRecord): void {
+    const childId = text(params, "sessionId") ?? "";
+    const info = record(params, "targetInfo");
+    if (text(info, "type") !== "iframe") {
+      void letGo(connection, childId);
+      return;
+    }
+    // compat: Chromium names an out-of-process frame's target for the
+    // frame, which is how the frame finds its session.
+    const frameId = text(info, "targetId") ?? "";
+    const child: FrameSession = {
+      id: childId,
+      send: connection.session(childId, (method, params) => {
+        if (method === "detached") void detachFrame(parent, child, frameId);
+        else trackFrame(child, method, params);
+      }),
+    };
+    const frame = frames.get(frameId);
+    if (frame) {
+      frame.session = child;
+      frame.context = null;
+    }
+    const scripts = new Map<string, Promise<string>>();
+    frameScripts.set(child, scripts);
+    for (const [id, source] of initSources)
+      scripts.set(id, addScript(child, source));
+    void Promise.all([
+      child.send("Page.enable"),
+      child.send("Runtime.enable"),
+      child.send("Target.setAutoAttach", ATTACH_FRAMES),
+      ...scripts.values(),
+    ])
+      .catch(() => undefined)
+      .then(() => child.send("Runtime.runIfWaitingForDebugger"))
+      .catch(() => undefined);
+  }
+
+  // compat: as Playwright tells them apart, a frame whose session ends is
+  // gone unless its parent took it back into its own process, which the
+  // parent reports before answering a round trip.
+  async function detachFrame(
+    parent: FrameSession,
+    child: FrameSession,
+    frameId: string,
+  ): Promise<void> {
+    connection.dropSession(child.id);
+    frameScripts.delete(child);
+    await parent
+      .send("Runtime.evaluate", { expression: "0" })
+      .catch(() => undefined);
+    if (frames.get(frameId)?.session === child) removeFrame(frameId);
+    for (const frame of [...frames.values()])
+      if (frame.session === child) removeFrame(frame.id);
+    settleContexts();
+  }
+
+  function addScript(session: FrameSession, source: string): Promise<string> {
+    return session
+      .send("Page.addScriptToEvaluateOnNewDocument", { source })
+      .then((reply) =>
+        requireText(reply, "identifier", "addScriptToEvaluateOnNewDocument"),
+      );
+  }
+
+  function frameList(): FrameInfo[] {
+    const list: FrameInfo[] = [];
+    const visit = (frame: FrameState, parentId: string | null): void => {
+      list.push({
+        id: frame.id,
+        parentId,
+        name: frame.name,
+        url: parentId === null ? currentUrl : frame.url,
+      });
+      for (const child of frames.values())
+        if (child.parentId === frame.id) visit(child, frame.id);
+    };
+    const main = frames.get(mainFrameId);
+    if (main) visit(main, null);
+    return list;
+  }
+
+  // A call that lands between a navigation's commit and the new
+  // document's start has no context to run in yet, so it waits for one.
+  function frameContext(frameId: string): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const check = (): boolean => {
+        const frame = frames.get(frameId);
+        const context = frame ? frame.context : null;
+        if (frame && context === null) return false;
+        contextWaits.delete(check);
+        clearTimeout(timer);
+        if (context === null) reject(new Error(FRAME_DETACHED));
+        else resolve(context);
+        return true;
+      };
+      const timer = setTimeout(() => {
+        contextWaits.delete(check);
+        reject(new Error("the frame's document has not started"));
+      }, CONTEXT_WAIT_MS);
+      contextWaits.add(check);
+      check();
+    });
+  }
 
   function handleEvent(method: string, params: JsonRecord): void {
     switch (method) {
@@ -724,6 +959,8 @@ async function openPage(
       }
       case "detached":
         connection.dropSession(sessionId);
+        frames.clear();
+        settleContexts();
         firstCommit.resolve();
         emit("detached", undefined);
         return;
@@ -930,6 +1167,7 @@ async function openPage(
     send("Runtime.enable"),
     send("Page.enable"),
     send("Page.getFrameTree"),
+    send("Target.setAutoAttach", ATTACH_FRAMES),
     // A headless tab is never the focused window; Playwright emulates
     // focus so :focus-visible and focus events behave as in a foreground tab.
     send("Emulation.setFocusEmulationEnabled", { enabled: true }),
@@ -943,6 +1181,22 @@ async function openPage(
   currentUrl =
     (text(mainFrame, "url") ?? currentUrl) +
     (text(mainFrame, "urlFragment") ?? "");
+  const addTree = (node: JsonRecord, parentId: string | null): void => {
+    const frame = record(node, "frame");
+    const id = text(frame, "id") ?? (parentId === null ? mainFrameId : "");
+    if (!frames.has(id))
+      frames.set(id, {
+        id,
+        parentId,
+        name: text(frame, "name") ?? "",
+        url: (text(frame, "url") ?? "") + (text(frame, "urlFragment") ?? ""),
+        session: mainSession,
+        context: null,
+      });
+    for (const child of list(node, "childFrames"))
+      if (isRecord(child)) addTree(child, id);
+  };
+  addTree(record(tree, "frameTree"), null);
 
   async function call(
     functionSource: string,
@@ -957,6 +1211,43 @@ async function openPage(
       globalObject = null;
       reply = await callOnce(functionSource, args);
     }
+    return callResult(reply);
+  }
+
+  async function callInFrame(
+    frameId: string,
+    functionSource: string,
+    args: readonly unknown[],
+  ): Promise<unknown> {
+    if (frameId === mainFrameId) return call(functionSource, args);
+    for (let attempt = 0; ; attempt += 1) {
+      const frame = frames.get(frameId);
+      if (!frame) throw new Error(FRAME_DETACHED);
+      const executionContextId = await frameContext(frameId);
+      try {
+        const reply = await sequence(
+          () => ({
+            functionDeclaration: functionSource,
+            executionContextId,
+            arguments: args.map((value) =>
+              value === undefined ? {} : { value },
+            ),
+            awaitPromise: true,
+            returnByValue: true,
+            userGesture: true,
+          }),
+          (params) => frame.session.send("Runtime.callFunctionOn", params),
+        );
+        return callResult(reply);
+      } catch (error) {
+        // A navigation destroyed the context: wait for the next one.
+        if (attempt > 0 || !STALE_OBJECT.test(String(error))) throw error;
+        if (frame.context === executionContextId) frame.context = null;
+      }
+    }
+  }
+
+  function callResult(reply: JsonRecord): unknown {
     const details = reply.exceptionDetails;
     if (isRecord(details)) {
       const message =
@@ -981,6 +1272,8 @@ async function openPage(
       },
     },
     call,
+    frames: frameList,
+    callInFrame,
     async navigate(url, waitUntil: WaitUntil) {
       const loaded = next(
         waitUntil === "domcontentloaded"
@@ -1011,6 +1304,9 @@ async function openPage(
         requireText(reply, "identifier", "addScriptToEvaluateOnNewDocument"),
       );
       initScripts.set(id, identifier);
+      initSources.set(id, source);
+      for (const [frame, scripts] of frameScripts)
+        scripts.set(id, addScript(frame, source));
       if (unanswered) unanswered.push(identifier.catch(() => undefined));
       else await identifier;
       return id;
@@ -1019,6 +1315,19 @@ async function openPage(
       const identifier = initScripts.get(id);
       if (identifier === undefined) return;
       initScripts.delete(id);
+      initSources.delete(id);
+      for (const [frame, scripts] of frameScripts) {
+        const own = scripts.get(id);
+        scripts.delete(id);
+        if (own)
+          void own
+            .then((ownIdentifier) =>
+              frame.send("Page.removeScriptToEvaluateOnNewDocument", {
+                identifier: ownIdentifier,
+              }),
+            )
+            .catch(() => undefined);
+      }
       await send("Page.removeScriptToEvaluateOnNewDocument", {
         identifier: await identifier,
       });

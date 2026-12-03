@@ -800,14 +800,16 @@ async function until<T>(
 function frameOffset(el: Element): { x: number; y: number } {
   // In an iframe the box is in the frame's viewport, but the pointer
   // event goes to the top page's, so each enclosing frame's content box
-  // adds its offset.
+  // adds its offset, up to this engine's own document: a frame's place
+  // in the documents above it comes from the frame's parent.
   let x = 0;
   let y = 0;
   for (
-    let frame = el.ownerDocument.defaultView?.frameElement;
-    frame;
-    frame = frame.ownerDocument.defaultView?.frameElement
+    let view = el.ownerDocument.defaultView;
+    view && view !== window && view.frameElement;
+    view = view.frameElement.ownerDocument.defaultView
   ) {
+    const frame = view.frameElement;
     const box = frame.getBoundingClientRect();
     x += box.x + frame.clientLeft;
     y += box.y + frame.clientTop;
@@ -1172,7 +1174,13 @@ function assertElement(
 function boundingBox(el: Element): Box | null {
   if (el.getClientRects().length === 0) return null;
   const r = el.getBoundingClientRect();
-  return { x: r.x, y: r.y, width: r.width, height: r.height };
+  const offset = frameOffset(el);
+  return {
+    x: r.x + offset.x,
+    y: r.y + offset.y,
+    width: r.width,
+    height: r.height,
+  };
 }
 
 // Aria snapshots, in Playwright's YAML shape: `- role "name" [attr]:` with
