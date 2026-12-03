@@ -20,6 +20,13 @@ import {
   Page,
   type PageContext,
 } from "./page.ts";
+import {
+  checkHeaders,
+  removeRoutes,
+  type RouteEntry,
+  routeEntry,
+  type RouteHandler,
+} from "./route.ts";
 import { fromPage } from "./serialize.ts";
 import { connectWebKit } from "./webkit.ts";
 
@@ -39,6 +46,8 @@ export interface ContextOptions extends MediaOptions {
   readonly launchOptions?: { readonly ignoreDefaultArgs?: readonly string[] };
   /** False stops the page's own scripts, for server-rendered markup. */
   readonly javaScriptEnabled?: boolean;
+  /** Headers every request from the context's pages carries. */
+  readonly extraHTTPHeaders?: Readonly<Record<string, string>>;
   /**
    * statius: the context can be kept for the worker's next file with
    * `keep`, on Chromium.
@@ -131,11 +140,14 @@ export class BrowserContext implements PageContext {
     readonly script: string | ((arg: unknown) => unknown);
     readonly arg: unknown;
   }[] = [];
+  private readonly routes: RouteEntry[] = [];
+  private extraHeaders: Readonly<Record<string, string>>;
   private driver: Promise<ContextDriver> | null = null;
 
   constructor(session: Session, options: ContextOptions = {}) {
     this.session = session;
     this.options = options;
+    this.extraHeaders = checkHeaders(options.extraHTTPHeaders ?? {});
   }
 
   private contextDriver(): Promise<ContextDriver> {
@@ -196,6 +208,8 @@ export class BrowserContext implements PageContext {
       {
         baseUrl: this.options.baseURL ?? this.session.baseUrl,
         engineSource: this.session.engineSource,
+        routes: () => this.routes,
+        extraHTTPHeaders: () => this.extraHeaders,
       },
       () => this,
     );
@@ -223,6 +237,8 @@ export class BrowserContext implements PageContext {
     });
     for (const { script, arg } of this.initScripts)
       await page.addInitScript(script, arg);
+    await page.syncRoutes();
+    if (Object.keys(this.extraHeaders).length > 0) await page.syncHeaders();
     return page;
   }
 
@@ -255,6 +271,36 @@ export class BrowserContext implements PageContext {
 
   async setOffline(offline: boolean): Promise<void> {
     for (const page of this.openPages) await page.setOffline(offline);
+  }
+
+  /**
+   * Routes the requests of every page in the context, the ones opened
+   * later too; a page's own routes take precedence, as in Playwright.
+   */
+  async route(url: string | RegExp, handler: RouteHandler): Promise<void> {
+    this.routes.unshift(routeEntry(url, handler));
+    await Promise.all(this.openPages.map((page) => page.syncRoutes()));
+  }
+
+  async unroute(url: string | RegExp, handler?: RouteHandler): Promise<void> {
+    removeRoutes(this.routes, url, handler);
+    await Promise.all(this.openPages.map((page) => page.syncRoutes()));
+  }
+
+  async unrouteAll(): Promise<void> {
+    this.routes.length = 0;
+    await Promise.all(this.openPages.map((page) => page.syncRoutes()));
+  }
+
+  /**
+   * Headers every request from the context's pages carries, under the
+   * ones a page sets itself.
+   */
+  async setExtraHTTPHeaders(
+    headers: Readonly<Record<string, string>>,
+  ): Promise<void> {
+    this.extraHeaders = checkHeaders(headers);
+    await Promise.all(this.openPages.map((page) => page.syncHeaders()));
   }
 
   /** The page's DevTools session: Chromium only, as in Playwright. */

@@ -954,6 +954,14 @@ async function attachPage(
         await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
       else if (!handler && enabled) await send("Fetch.disable");
     },
+    async setExtraHeaders(headers) {
+      // The headers belong to the Network domain, which must be on.
+      if (!networkEnabled) {
+        networkEnabled = true;
+        await send("Network.enable");
+      }
+      await send("Network.setExtraHTTPHeaders", { headers });
+    },
     async answerDialog(accept, promptText) {
       await direct("Page.handleJavaScriptDialog", {
         accept,

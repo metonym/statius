@@ -30,7 +30,16 @@ import {
 } from "./network.ts";
 import type { Step, TextMatch } from "./page-engine.ts";
 import { poll } from "./poll.ts";
-import { createRoute, type Route, toUrlPattern } from "./route.ts";
+import {
+  checkHeaders,
+  decideRoute,
+  mergeHeaders,
+  removeRoutes,
+  type RouteEntry,
+  routeEntry,
+  type RouteHandler,
+  toUrlPattern,
+} from "./route.ts";
 import {
   deserialize,
   fromPage,
@@ -171,6 +180,10 @@ export interface PageContext {
     arg?: unknown,
   ): Promise<void>;
   setOffline(offline: boolean): Promise<void>;
+  route(url: string | RegExp, handler: RouteHandler): Promise<void>;
+  unroute(url: string | RegExp, handler?: RouteHandler): Promise<void>;
+  unrouteAll(): Promise<void>;
+  setExtraHTTPHeaders(headers: Readonly<Record<string, string>>): Promise<void>;
   /** The page's DevTools session: Chromium only, as in Playwright. */
   newCDPSession(page: Page): Promise<CDPSession>;
   newPage(): Promise<Page>;
@@ -182,6 +195,9 @@ export interface PageContext {
 interface PageOwner {
   readonly baseUrl: string;
   readonly engineSource: Promise<string>;
+  /** The context's routes, which the page's own take precedence over. */
+  routes(): readonly RouteEntry[];
+  extraHTTPHeaders(): Readonly<Record<string, string>>;
 }
 
 /** What a page starts with, from its context's options. */
@@ -290,10 +306,9 @@ export class Page {
   };
   private readonly initScripts: string[] = [];
   private readonly listeners = new Map<string, Set<Listener>>();
-  private readonly routes: {
-    readonly pattern: RegExp;
-    readonly handler: (route: Route) => unknown;
-  }[] = [];
+  private readonly routes: RouteEntry[] = [];
+  private routing = false;
+  private extraHeaders: Readonly<Record<string, string>> = {};
   private closed = false;
   private tracking = false;
   private scriptsEnabled = true;
@@ -929,24 +944,53 @@ export class Page {
     return this.locator(selector).evaluateAll(fn, arg);
   }
 
-  async route(
-    url: string | RegExp,
-    handler: (route: Route) => unknown,
-  ): Promise<void> {
-    this.routes.unshift({ pattern: toUrlPattern(url), handler });
-    await this.driver.route(async (request) => {
-      const match = this.routes.find((r) => r.pattern.test(request.url));
-      if (!match) return { kind: "continue" };
-      const { route, decision } = createRoute(request);
-      await match.handler(route);
-      return decision;
-    });
+  async route(url: string | RegExp, handler: RouteHandler): Promise<void> {
+    this.routes.unshift(routeEntry(url, handler));
+    await this.syncRoutes();
+  }
+
+  async unroute(url: string | RegExp, handler?: RouteHandler): Promise<void> {
+    removeRoutes(this.routes, url, handler);
+    await this.syncRoutes();
   }
 
   async unrouteAll(): Promise<void> {
-    if (this.routes.length === 0) return;
     this.routes.length = 0;
-    await this.driver.route(null);
+    await this.syncRoutes();
+  }
+
+  /**
+   * statius: routes requests while the page or its context has a route,
+   * the page's first, as Playwright does; the context calls it when its
+   * routes change.
+   */
+  async syncRoutes(): Promise<void> {
+    const wanted = this.routes.length > 0 || this.owner.routes().length > 0;
+    if (wanted === this.routing) return;
+    this.routing = wanted;
+    await this.driver.route(
+      wanted
+        ? (request) => decideRoute(request, this.routes, this.owner.routes())
+        : null,
+    );
+  }
+
+  async setExtraHTTPHeaders(
+    headers: Readonly<Record<string, string>>,
+  ): Promise<void> {
+    this.extraHeaders = checkHeaders(headers);
+    await this.syncHeaders();
+  }
+
+  /**
+   * statius: sends the context's extra headers with the page's over
+   * them, as Playwright merges them; the context calls it when its
+   * headers change.
+   */
+  async syncHeaders(): Promise<void> {
+    await this.driver.setExtraHeaders(
+      mergeHeaders(this.owner.extraHTTPHeaders(), this.extraHeaders),
+    );
   }
 
   async setOffline(offline: boolean): Promise<void> {

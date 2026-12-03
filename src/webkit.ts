@@ -494,6 +494,7 @@ async function createPage(
   let touch = false;
   let offline: boolean | null = null;
   let timezone: string | null = null;
+  let extraHeaders: Readonly<Record<string, string>> | null = null;
   let decide: ((request: RouteRequest) => Promise<RouteDecision>) | null = null;
   let lastConsole: { event: ConsoleEvent; count: number } | null = null;
   // Requests in flight, by target and requestId, since each target is its
@@ -690,6 +691,11 @@ async function createPage(
       timezone === null
         ? null
         : session.send("Page.setTimeZone", { timeZone: timezone }),
+      extraHeaders === null
+        ? null
+        : session.send("Network.setExtraHTTPHeaders", {
+            headers: extraHeaders,
+          }),
       decide ? applyInterception(session, true) : null,
     ]);
   }
@@ -1399,6 +1405,12 @@ async function createPage(
       decide = handler;
       if (enabled === (handler !== null)) return;
       await updateAll((session) => applyInterception(session, !enabled));
+    },
+    async setExtraHeaders(headers) {
+      extraHeaders = headers;
+      await updateAll((session) =>
+        session.send("Network.setExtraHTTPHeaders", { headers }),
+      );
     },
     async answerDialog(accept, promptText) {
       await proxy("Dialog.handleJavaScriptDialog", {

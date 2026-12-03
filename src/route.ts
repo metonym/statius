@@ -42,7 +42,7 @@ const STALE_HEADERS: ReadonlySet<string> = new Set([
   "content-encoding",
 ]);
 
-export function createRoute(request: RouteRequest): {
+function createRoute(request: RouteRequest): {
   readonly route: Route;
   readonly decision: Promise<RouteDecision>;
 } {
@@ -116,4 +116,79 @@ export function toUrlPattern(glob: string | RegExp): RegExp {
     .replace(GLOB_SPECIAL, "\\$&")
     .replace(GLOB_STARS, (match) => (match === "**" ? ".*" : "[^/]*"));
   return new RegExp(`^${source}$`);
+}
+
+export type RouteHandler = (route: Route) => unknown;
+
+export interface RouteEntry {
+  readonly url: string | RegExp;
+  readonly pattern: RegExp;
+  readonly handler: RouteHandler;
+}
+
+export function routeEntry(
+  url: string | RegExp,
+  handler: RouteHandler,
+): RouteEntry {
+  return { url, pattern: toUrlPattern(url), handler };
+}
+
+// compat: as Playwright's `unroute`, a route goes when its URL is the
+// same glob or RegExp, and its handler, when one is given, is the same.
+export function removeRoutes(
+  routes: RouteEntry[],
+  url: string | RegExp,
+  handler?: RouteHandler,
+): void {
+  const same = (entry: RouteEntry): boolean =>
+    (typeof url === "string" || typeof entry.url === "string"
+      ? entry.url === url
+      : entry.url.source === url.source && entry.url.flags === url.flags) &&
+    (handler === undefined || entry.handler === handler);
+  for (let i = routes.length - 1; i >= 0; i--) {
+    const entry = routes[i];
+    if (entry && same(entry)) routes.splice(i, 1);
+  }
+}
+
+export async function decideRoute(
+  request: RouteRequest,
+  ...routeLists: readonly (readonly RouteEntry[])[]
+): Promise<RouteDecision> {
+  for (const routes of routeLists) {
+    const match = routes.find((r) => r.pattern.test(request.url));
+    if (!match) continue;
+    const { route, decision } = createRoute(request);
+    await match.handler(route);
+    return decision;
+  }
+  return { kind: "continue" };
+}
+
+// compat: as Playwright merges them, names lowercase and a later set's
+// value winning.
+export function mergeHeaders(
+  ...sets: readonly Readonly<Record<string, string>>[]
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const headers of sets)
+    for (const [name, value] of Object.entries(headers))
+      merged[name.toLowerCase()] = value;
+  return merged;
+}
+
+// compat: Playwright's check and message, since a header's value
+// reaches the browser as a string or not at all.
+export function checkHeaders(
+  headers: Readonly<Record<string, unknown>>,
+): Record<string, string> {
+  const checked: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (typeof value !== "string")
+      throw new Error(
+        `Expected value of header "${name}" to be String, but "${typeof value}" is found.`,
+      );
+    checked[name] = value;
+  }
+  return checked;
 }

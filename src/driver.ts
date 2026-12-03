@@ -236,6 +236,11 @@ export interface PageDriver {
   route(
     decide: ((request: RouteRequest) => Promise<RouteDecision>) | null,
   ): Promise<void>;
+  /**
+   * Headers every request from the page carries, replacing the set
+   * before; names are lowercase.
+   */
+  setExtraHeaders(headers: Readonly<Record<string, string>>): Promise<void>;
   /** Answers the dialog that is open. */
   answerDialog(accept: boolean, promptText?: string): Promise<void>;
   on<K extends keyof PageEvents>(event: K, listener: PageListener<K>): void;

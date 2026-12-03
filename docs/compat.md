@@ -79,10 +79,11 @@ Each throws or is absent until it lands:
 
 - **Visual comparison:** `toHaveScreenshot`, `toMatchSnapshot`.
   `page.screenshot()` and `locator.screenshot()` work.
-- **Network:** `context.route`, `routeFromHAR`, `setExtraHTTPHeaders`,
+- **Network:** `routeFromHAR`, `route.fallback()`, `route`'s `times`,
   the `request` fixture (`APIRequestContext`),
   the context's `request` and `response` events.
-  `page.route` and the page's network events work.
+  `page.route`, `context.route`, `setExtraHTTPHeaders`
+  and the page's network events work.
 - **Frames:** `page.frames()`, `mainFrame()`, `frame()`;
   `frameLocator` and `contentFrame()` work.
 - **More pages:** `popup` events and `opener()`;
@@ -93,8 +94,8 @@ Each throws or is absent until it lands:
 - **Actions:** `dragTo`, `dragAndDrop`;
   `page.mouse` can drag step by step.
 - **Context options:** `storageState`, `userAgent`, `geolocation`,
-  `httpCredentials`, `extraHTTPHeaders`, `ignoreHTTPSErrors`,
-  `bypassCSP`, `serviceWorkers`, `testIdAttribute`.
+  `httpCredentials`, `ignoreHTTPSErrors`, `bypassCSP`,
+  `serviceWorkers`, `testIdAttribute`.
 - **Assertions:** `expect.extend`.
 - **Artifacts:** traces, video, `page.pdf()`, JS and CSS coverage.
 - **Tooling:** UI mode, codegen, the HTML reporter;
