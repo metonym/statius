@@ -1,6 +1,6 @@
 {
   "name": "statius",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Playwright's test API on bun test, with no dependencies.",
   "license": "MIT",
   "author": "Eric Liu (https://github.com/metonym)",
