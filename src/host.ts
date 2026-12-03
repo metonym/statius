@@ -188,6 +188,10 @@ export function hostMode(options: HostOptions): Mode {
       // What a test set on the shared page and context ends with it.
       await p.unrouteAll();
       await context?.unrouteAll();
+      // compat: Playwright gives each test a new context, so a function one
+      // exposed is gone in the next, and the name free to expose again.
+      await p.removeBindings();
+      await context?.removeBindings();
       await p.setExtraHTTPHeaders({});
       // Unmount, then let exit animations end: a portalled tooltip leaves
       // the page only after its fade, and the next test would find it.

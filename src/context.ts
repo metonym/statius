@@ -5,6 +5,7 @@
 
 import { join } from "node:path";
 
+import type { BindingCallback } from "./binding.ts";
 import type { BrowserName } from "./browsers.ts";
 import { connectChromium } from "./chromium.ts";
 import {
@@ -225,6 +226,7 @@ export class BrowserContext implements PageContext {
     readonly arg: unknown;
   }[] = [];
   private readonly routes: RouteEntry[] = [];
+  private readonly bindings = new Map<string, BindingCallback>();
   private extraHeaders: Readonly<Record<string, string>>;
   private settings: Settings;
   private driver: Promise<ContextDriver> | null = null;
@@ -407,6 +409,7 @@ export class BrowserContext implements PageContext {
         routes: () => this.routes,
         extraHTTPHeaders: () => this.extraHeaders,
         testIdAttribute: () => this.settings.testIdAttribute,
+        binding: (name) => this.bindings.get(name),
       },
       () => this,
       popup?.opener ?? null,
@@ -447,6 +450,8 @@ export class BrowserContext implements PageContext {
     });
     for (const { script, arg } of this.initScripts)
       await page.addInitScript(script, arg);
+    for (const name of this.bindings.keys())
+      await page.installBinding(name, popup !== null);
     await page.syncRoutes();
     if (Object.keys(this.extraHeaders).length > 0) await page.syncHeaders();
     return page;
@@ -541,6 +546,42 @@ export class BrowserContext implements PageContext {
     // compat: as in Playwright, it covers the pages opened later too.
     this.initScripts.push({ script, arg });
     for (const page of this.openPages) await page.addInitScript(script, arg);
+  }
+
+  /**
+   * `page.exposeBinding` for every page in the context, the ones opened
+   * later too, popups included.
+   */
+  async exposeBinding(name: string, callback: BindingCallback): Promise<void> {
+    if (this.bindings.has(name))
+      throw new Error(`Function "${name}" has been already registered`);
+    if (this.openPages.some((page) => page.hasBinding(name)))
+      throw new Error(
+        `Function "${name}" has been already registered in one of the pages`,
+      );
+    this.bindings.set(name, callback);
+    await Promise.all(this.openPages.map((page) => page.installBinding(name)));
+  }
+
+  /** `exposeBinding` for a function that takes the page's arguments only. */
+  async exposeFunction(
+    name: string,
+    callback: (...args: never[]) => unknown,
+  ): Promise<void> {
+    await this.exposeBinding(name, (_source, ...args) => callback(...args));
+  }
+
+  /**
+   * statius: removes the functions the context exposed from its pages,
+   * so a test sharing it starts without them.
+   */
+  async removeBindings(): Promise<void> {
+    const names = [...this.bindings.keys()];
+    this.bindings.clear();
+    if (names.length > 0)
+      await Promise.all(
+        this.openPages.map((page) => page.removeBindings(names)),
+      );
   }
 
   async setOffline(offline: boolean): Promise<void> {

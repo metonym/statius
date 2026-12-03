@@ -228,6 +228,11 @@ export interface PageDriver {
   /** A script that runs before the page's own in every new document. */
   addInitScript(source: string): Promise<string>;
   removeInitScript(id: string): Promise<void>;
+  /**
+   * Puts a function `window[name]` in the current document and every new
+   * one; each string the page passes it reaches `listener`.
+   */
+  addBinding(name: string, listener: (payload: string) => void): Promise<void>;
   setViewport(
     viewport: Viewport,
     deviceScaleFactor: number,

@@ -55,6 +55,14 @@ Where bun test or the browsers work differently, it does what follows.
   as `goto`'s `networkidle` does.
 - **`evaluateHandle` isn't supported.**
   Return a value instead.
+- **`exposeFunction` and `exposeBinding` expose in the main frame
+  only,** where Playwright exposes in every frame,
+  so `exposeBinding`'s `source` has `page` and `context` but no `frame`,
+  and it takes no `handle` option.
+  Arguments and return values cross as JSON, as `evaluate`'s do:
+  a `Date`, `Map` or class instance arrives as a plain object.
+  In `hostMode`, what a test exposed is gone when it ends,
+  as in Playwright, where each test gets a new context.
 - **Firefox isn't supported.**
 
 ## The network
@@ -134,8 +142,7 @@ Each throws or is absent until it lands:
 - **Context events:** `console`, `dialog`, `weberror`;
   `page` and `close` work.
 - **Page events:** `download`, `websocket`, `worker`.
-- **Calls into the test:** `exposeFunction`,
-  `exposeBinding`, `addLocatorHandler`.
+- **Calls into the test:** `addLocatorHandler`.
 - **Actions:** `dragTo`, `dragAndDrop`;
   `page.mouse` can drag step by step.
 - **Context options:** `serviceWorkers`.

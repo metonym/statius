@@ -5,6 +5,16 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 
+import {
+  BINDING,
+  type BindingCall,
+  type BindingCallback,
+  installSource,
+  parseBindingCall,
+  REMOVE,
+  SETTLE,
+  settleWith,
+} from "./binding.ts";
 import type { Cookie, SetCookie } from "./cookies.ts";
 import type {
   Box,
@@ -219,6 +229,11 @@ export interface PageContext {
   unroute(url: string | RegExp, handler?: RouteHandler): Promise<void>;
   unrouteAll(): Promise<void>;
   setExtraHTTPHeaders(headers: Readonly<Record<string, string>>): Promise<void>;
+  exposeBinding(name: string, callback: BindingCallback): Promise<void>;
+  exposeFunction(
+    name: string,
+    callback: (...args: never[]) => unknown,
+  ): Promise<void>;
   /** The page's DevTools session: Chromium only, as in Playwright. */
   newCDPSession(page: Page): Promise<CDPSession>;
   newPage(): Promise<Page>;
@@ -265,6 +280,8 @@ interface PageOwner {
   extraHTTPHeaders(): Readonly<Record<string, string>>;
   /** The context's `testIdAttribute`, when it sets one. */
   testIdAttribute(): string | undefined;
+  /** The callback the context exposed as `name`. */
+  binding(name: string): BindingCallback | undefined;
 }
 
 /** What a page starts with, from its context's options. */
@@ -383,6 +400,10 @@ export class Page {
     contrast: null,
   };
   private readonly initScripts: string[] = [];
+  /** The functions exposed here, the page's own and its context's. */
+  private readonly bindingScripts = new Map<string, string>();
+  private readonly ownBindings = new Map<string, BindingCallback>();
+  private bound: Promise<void> | null = null;
   private readonly listeners = new Map<string, Set<Listener>>();
   private readonly routes: RouteEntry[] = [];
   private routing = false;
@@ -930,6 +951,88 @@ export class Page {
           : (script.content ??
             (script.path ? await Bun.file(script.path).text() : ""));
     this.initScripts.push(await this.driver.addInitScript(source));
+  }
+
+  /**
+   * Adds `window[name]` to the page, now and after it navigates: the page
+   * calls it, `callback` runs here with the page and context first, and
+   * the page's promise settles with what it returns or throws.
+   */
+  async exposeBinding(name: string, callback: BindingCallback): Promise<void> {
+    if (this.ownBindings.has(name))
+      throw new Error(`Function "${name}" has been already registered`);
+    if (this.owner.binding(name))
+      throw new Error(
+        `Function "${name}" has been already registered in the browser context`,
+      );
+    this.ownBindings.set(name, callback);
+    await this.installBinding(name);
+  }
+
+  /** `exposeBinding` for a function that takes the page's arguments only. */
+  async exposeFunction(
+    name: string,
+    callback: (...args: never[]) => unknown,
+  ): Promise<void> {
+    await this.exposeBinding(name, (_source, ...args) => callback(...args));
+  }
+
+  /** statius: whether `name` is exposed on this page itself. */
+  hasBinding(name: string): boolean {
+    return this.ownBindings.has(name);
+  }
+
+  /**
+   * statius: installs `window[name]` for a function the page or its
+   * context exposed; a held popup gets it in its first document only.
+   */
+  async installBinding(name: string, held = false): Promise<void> {
+    this.bound ??= this.driver.addBinding(BINDING, (payload) => {
+      const call = parseBindingCall(payload);
+      if (call) void this.answerBinding(call);
+    });
+    await this.bound;
+    const source = installSource(name);
+    this.bindingScripts.set(name, await this.driver.addInitScript(source));
+    if (!held) await this.driver.call(EVAL_SOURCE, [source]);
+  }
+
+  /**
+   * statius: removes exposed functions, `names` or the page's own, from
+   * the page and its later documents, so a test sharing it starts
+   * without them.
+   */
+  async removeBindings(names?: readonly string[]): Promise<void> {
+    const removed = names ?? [...this.ownBindings.keys()];
+    for (const name of removed) {
+      this.ownBindings.delete(name);
+      const id = this.bindingScripts.get(name);
+      if (id === undefined) continue;
+      this.bindingScripts.delete(name);
+      await this.driver.removeInitScript(id);
+    }
+    if (removed.length > 0 && !this.closed)
+      await this.driver.call(REMOVE, [removed]);
+  }
+
+  private async answerBinding(call: BindingCall): Promise<void> {
+    const callback =
+      this.ownBindings.get(call.name) ?? this.owner.binding(call.name);
+    let reply: Record<string, unknown>;
+    try {
+      if (!callback) throw new Error(`Function "${call.name}" is not exposed`);
+      const value: unknown = await callback(
+        { page: this, context: this.contextRef() },
+        ...fromPage<never[]>(call.args),
+      );
+      reply = settleWith({ ok: true, value });
+    } catch (error) {
+      reply = settleWith({ ok: false, error });
+    }
+    // The page may have navigated or closed since; its call is gone too.
+    await this.driver
+      .call(SETTLE, [call.doc, call.seq, reply])
+      .catch(() => undefined);
   }
 
   async clearInitScripts(): Promise<void> {

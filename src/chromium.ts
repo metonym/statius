@@ -614,6 +614,7 @@ async function openPage(
   // before the browser names the script.
   const initScripts = new Map<string, Promise<string>>();
   let nextScriptId = 0;
+  const bindings = new Map<string, (payload: string) => void>();
 
   function handleEvent(method: string, params: JsonRecord): void {
     switch (method) {
@@ -646,6 +647,11 @@ async function openPage(
         });
         return;
       }
+      case "Runtime.bindingCalled":
+        bindings.get(text(params, "name") ?? "")?.(
+          text(params, "payload") ?? "",
+        );
+        return;
       case "Fetch.requestPaused":
         void answerRequest(params);
         return;
@@ -1016,6 +1022,11 @@ async function openPage(
       await send("Page.removeScriptToEvaluateOnNewDocument", {
         identifier: await identifier,
       });
+    },
+    async addBinding(name, listener) {
+      bindings.set(name, listener);
+      // It covers the document there now and every one after.
+      await send("Runtime.addBinding", { name });
     },
     async setViewport(viewport: Viewport, deviceScaleFactor, mobile) {
       await send("Emulation.setDeviceMetricsOverride", {

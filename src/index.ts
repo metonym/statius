@@ -3,6 +3,7 @@
 // the installer. AxeBuilder is `statius/axe`'s alone, so that entry's
 // types own it and keep its default export.
 
+export type { BindingCallback, BindingSource } from "./binding.ts";
 export {
   type BrowserName,
   browsersDirectory,

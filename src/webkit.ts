@@ -552,6 +552,7 @@ async function createPage(
   const waits = new Set<PendingWait>();
   const failedLoads = new Map<string, string>();
   const initScripts = new Map<string, string>();
+  const bindings = new Map<string, (payload: string) => void>();
   const firstTarget = Promise.withResolvers<void>();
   let current: TargetSession | null = null;
   let provisional: TargetSession | null = null;
@@ -759,6 +760,9 @@ async function createPage(
       session.send("Page.overrideUserAgent", { value: userAgent }),
       bypassCSP ? session.send("Page.setBypassCSP", { enabled: true }) : null,
       session.send("Page.setBootstrapScript", { source: bootstrapSource() }),
+      ...[...bindings.keys()].map((name) =>
+        session.send("Runtime.addBinding", { name }),
+      ),
       session.send("Page.setTouchEmulationEnabled", { enabled: touch }),
       // A picker can't open headless; it becomes a `filechooser` event.
       session.send("Page.setInterceptFileChooserDialog", { enabled: true }),
@@ -961,6 +965,11 @@ async function createPage(
       }
       case "Page.fileChooserOpened":
         void openFileChooser(session, params);
+        return;
+      case "Runtime.bindingCalled":
+        bindings.get(text(params, "name") ?? "")?.(
+          text(params, "argument") ?? "",
+        );
         return;
       case "Console.messageAdded":
         onConsoleMessage(record(params, "message"));
@@ -1312,6 +1321,13 @@ async function createPage(
       if (!initScripts.delete(id)) return;
       await updateAll((session) =>
         session.send("Page.setBootstrapScript", { source: bootstrapSource() }),
+      );
+    },
+    async addBinding(name, listener) {
+      bindings.set(name, listener);
+      // Each target is its own process, so a new one gets it too.
+      await updateAll((session) =>
+        session.send("Runtime.addBinding", { name }),
       );
     },
     async setViewport(size: Viewport, deviceScaleFactor, isMobile) {
