@@ -13,6 +13,8 @@ import type {
   DialogEvent,
   FileChooserEvent,
   FilePayload,
+  Geolocation,
+  HttpCredentials,
   MediaState,
   MouseButton,
   PageDriver,
@@ -61,6 +63,17 @@ const ENGINE_CALL =
 // `(0, eval)` is an indirect eval, so the source runs in the page's
 // global scope, statements included.
 const EVAL_SOURCE = "function (source) { return (0, eval)(source); }";
+
+// compat: Playwright's `selectors.setTestIdAttribute` sets it for every
+// page after; a context's `testIdAttribute` option for its own.
+const testIds = { attribute: "data-testid" };
+
+/** Playwright's `selectors`: the attribute `getByTestId` matches. */
+export const selectors = {
+  setTestIdAttribute(attributeName: string): void {
+    testIds.attribute = attributeName;
+  },
+};
 
 /** How fast a page plays its animations and transitions. */
 export type Motion = "fast" | "real";
@@ -182,6 +195,13 @@ export interface PageContext {
     arg?: unknown,
   ): Promise<void>;
   setOffline(offline: boolean): Promise<void>;
+  setGeolocation(
+    geolocation: {
+      readonly latitude: number;
+      readonly longitude: number;
+      readonly accuracy?: number;
+    } | null,
+  ): Promise<void>;
   route(url: string | RegExp, handler: RouteHandler): Promise<void>;
   unroute(url: string | RegExp, handler?: RouteHandler): Promise<void>;
   unrouteAll(): Promise<void>;
@@ -210,6 +230,8 @@ interface PageOwner {
   /** The context's routes, which the page's own take precedence over. */
   routes(): readonly RouteEntry[];
   extraHTTPHeaders(): Readonly<Record<string, string>>;
+  /** The context's `testIdAttribute`, when it sets one. */
+  testIdAttribute(): string | undefined;
 }
 
 /** What a page starts with, from its context's options. */
@@ -222,6 +244,11 @@ interface PageSetup {
   readonly timezoneId?: string;
   readonly media: MediaOptions;
   readonly scriptsEnabled: boolean;
+  readonly userAgent?: string;
+  readonly geolocation?: Geolocation;
+  readonly httpCredentials?: HttpCredentials;
+  readonly ignoreHTTPSErrors: boolean;
+  readonly bypassCSP: boolean;
 }
 
 function toTextMatch(match: string | RegExp): TextMatch {
@@ -412,6 +439,13 @@ export class Page {
     if (setup.hasTouch) await this.driver.setTouch(true);
     if (setup.locale) await this.driver.setLocale(setup.locale);
     if (setup.timezoneId) await this.driver.setTimezone(setup.timezoneId);
+    if (setup.userAgent !== undefined)
+      await this.driver.setUserAgent(setup.userAgent);
+    if (setup.geolocation) await this.driver.setGeolocation(setup.geolocation);
+    if (setup.httpCredentials)
+      await this.driver.setHttpCredentials(setup.httpCredentials);
+    if (setup.ignoreHTTPSErrors) await this.driver.setIgnoreHTTPSErrors(true);
+    if (setup.bypassCSP) await this.driver.setBypassCSP(true);
     await this.setViewportSize(setup.viewport ?? DEFAULT_VIEWPORT);
     const { colorScheme, reducedMotion, forcedColors, contrast } = setup.media;
     if (colorScheme ?? reducedMotion ?? forcedColors ?? contrast)
@@ -425,6 +459,11 @@ export class Page {
 
   context(): PageContext {
     return this.contextRef();
+  }
+
+  /** statius: the attribute this page's `getByTestId` matches. */
+  testIdAttribute(): string {
+    return this.owner.testIdAttribute() ?? testIds.attribute;
   }
 
   /** The context's `request`: its cookies, both ways. */
@@ -1207,7 +1246,11 @@ export class Locator {
   }
   getByTestId(id: string | RegExp): Locator {
     return this.with(
-      { kind: "testid", id: toTextMatch(id) },
+      {
+        kind: "testid",
+        id: toTextMatch(id),
+        attribute: this.pageRef.testIdAttribute(),
+      },
       `getByTestId(${describeMatch(id)})`,
     );
   }

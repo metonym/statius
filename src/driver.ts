@@ -197,6 +197,22 @@ export interface CDPSession {
   detach(): Promise<void>;
 }
 
+/** A position the page's `navigator.geolocation` reports. */
+export interface Geolocation {
+  readonly latitude: number;
+  readonly longitude: number;
+  /** In meters. */
+  readonly accuracy: number;
+}
+
+/** What the page answers an HTTP authentication challenge with. */
+export interface HttpCredentials {
+  readonly username: string;
+  readonly password: string;
+  /** Only challenges from this origin get them; any origin's when absent. */
+  readonly origin?: string;
+}
+
 export interface PageDriver {
   /** The raw protocol session: CDP on Chromium, none on WebKit. */
   readonly protocol: ProtocolSession | null;
@@ -224,6 +240,19 @@ export interface PageDriver {
   setTimezone(timezoneId: string): Promise<void>;
   /** Stops the page's own scripts; statius's calls still run. */
   setScriptsEnabled(enabled: boolean): Promise<void>;
+  /**
+   * The user agent `navigator` and every request report; null restores
+   * the browser's.
+   */
+  setUserAgent(userAgent: string | null): Promise<void>;
+  /** The position geolocation reports; null reports none. */
+  setGeolocation(geolocation: Geolocation | null): Promise<void>;
+  /** Ignores the page's Content Security Policy from its next document. */
+  setBypassCSP(enabled: boolean): Promise<void>;
+  /** Loads HTTPS pages whose certificate doesn't verify. */
+  setIgnoreHTTPSErrors(ignore: boolean): Promise<void>;
+  /** Answers HTTP authentication with these; null declines it. */
+  setHttpCredentials(credentials: HttpCredentials | null): Promise<void>;
   mouse(input: MouseInput): Promise<void>;
   key(input: KeyInput): Promise<void>;
   insertText(text: string): Promise<void>;

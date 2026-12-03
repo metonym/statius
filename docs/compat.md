@@ -45,6 +45,12 @@ Where bun test or the browsers work differently, it does what follows.
   statius doesn't ship the protocol's types.
 - **`javaScriptEnabled: false`** stops the page's scripts;
   statius's own calls still run.
+- **`addScriptTag({ content })` evaluates the content** instead of
+  adding an inline `<script>`, so on Chromium a policy that blocks
+  inline script doesn't stop it, where Playwright's throws.
+- **`testIdAttribute` is a context option too,**
+  for `browser.newContext`, besides `test.use`
+  and `selectors.setTestIdAttribute`; `selectors` has nothing else.
 - **`evaluateHandle` isn't supported.**
   Return a value instead.
 - **Firefox isn't supported.**
@@ -65,7 +71,8 @@ Where bun test or the browsers work differently, it does what follows.
 - **`failure().errorText` is the browser's own,** as in Playwright:
   `net::ERR_CONNECTION_REFUSED` on Chromium, WebKit's message on WebKit.
 - **An `APIRequestContext` sends with Bun's `fetch`,**
-  so its requests carry Bun's user agent, not the browser's.
+  so its requests carry Bun's user agent,
+  not the browser's or the context's `userAgent`.
   It has no `ignoreHTTPSErrors`, `httpCredentials`, `proxy`,
   `maxRetries` or `clientCertificates`,
   `fetch` takes a URL and not a `Request`,
@@ -81,6 +88,14 @@ Where bun test or the browsers work differently, it does what follows.
   its tests share one context, kept warm across files,
   so there's no fresh context to load a state into.
   Add the cookies with `context.addCookies` instead.
+- **`hostMode` throws on `bypassCSP`,
+  `httpCredentials` and `ignoreHTTPSErrors`,**
+  which leave state in the shared context a test can't take back:
+  the host page loads once, under the policy it had then;
+  the browser caches a realm's credentials;
+  and it pools a connection it made past a certificate error.
+  It sets `userAgent`, `geolocation` and `testIdAttribute` per test,
+  and a test without one gets the default back.
 
 ## Assertions
 
@@ -121,8 +136,9 @@ Each throws or is absent until it lands:
   `exposeBinding`, `addLocatorHandler`.
 - **Actions:** `dragTo`, `dragAndDrop`;
   `page.mouse` can drag step by step.
-- **Context options:** `userAgent`, `geolocation`, `httpCredentials`,
-  `ignoreHTTPSErrors`, `bypassCSP`, `serviceWorkers`, `testIdAttribute`.
+- **Context options:** `serviceWorkers`.
+  `userAgent`, `geolocation`, `httpCredentials`, `ignoreHTTPSErrors`,
+  `bypassCSP` and `testIdAttribute` work.
 - **Artifacts:** traces, video, `page.pdf()`, JS and CSS coverage.
 - **Tooling:** UI mode, codegen, the HTML reporter;
   bun test's console and JUnit reporters stand in.

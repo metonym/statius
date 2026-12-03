@@ -146,6 +146,17 @@ export function hostMode(options: HostOptions): Mode {
         throw new Error(
           "hostMode: storageState needs a fresh context per test; use freshMode, or add the cookies with context.addCookies",
         );
+      // compat: these leave state in the shared context that a test
+      // can't take back: the host page loads once, under the policy it had
+      // then; the browser caches a realm's credentials, and pools a
+      // connection it made past a certificate error.
+      const unshared = (
+        ["bypassCSP", "httpCredentials", "ignoreHTTPSErrors"] as const
+      ).find((name) => use[name] !== undefined && use[name] !== false);
+      if (unshared)
+        throw new Error(
+          `hostMode: ${unshared} needs a fresh context per test, since the file's tests share one; use freshMode`,
+        );
       page ??= await open(use, session);
       if (!context) throw new Error("hostMode: the file's context closed");
       const viewport = use.viewport ?? DEFAULT_VIEWPORT;
@@ -158,6 +169,9 @@ export function hostMode(options: HostOptions): Mode {
       // compat: the file's tests share one context here, where Playwright
       // gives each its own, so each test sets its own extra headers.
       await context.setExtraHTTPHeaders(use.extraHTTPHeaders ?? {});
+      // The same for the user agent, geolocation and test id attribute;
+      // a test without one gets the default.
+      await context.useOptions(use);
       // Park the pointer where no fixture renders.
       await page.mouse.move(viewport.width - 1, viewport.height - 1);
       return { page, context };

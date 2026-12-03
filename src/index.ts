@@ -16,6 +16,7 @@ export {
   type CDPSession,
   type ContextOptions,
   createSession,
+  type GeolocationOptions,
   type Session,
 } from "./context.ts";
 export type { Cookie, SetCookie } from "./cookies.ts";
@@ -23,6 +24,7 @@ export type {
   ColorScheme,
   Contrast,
   ForcedColors,
+  HttpCredentials,
   ReducedMotion,
 } from "./driver.ts";
 export {
@@ -68,6 +70,7 @@ export {
   type PageEventMap,
   type RoleOptions,
   type ScreenshotOptions,
+  selectors,
   type TextOptions,
   type TimeoutOptions,
   type UrlMatch,

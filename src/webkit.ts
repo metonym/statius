@@ -518,6 +518,8 @@ async function createPage(
   let offline: boolean | null = null;
   let timezone: string | null = null;
   let extraHeaders: Readonly<Record<string, string>> | null = null;
+  let userAgent = USER_AGENT;
+  let bypassCSP = false;
   let decide: ((request: RouteRequest) => Promise<RouteDecision>) | null = null;
   let lastConsole: { event: ConsoleEvent; count: number } | null = null;
   // Requests in flight, by target and requestId, since each target is its
@@ -695,7 +697,8 @@ async function createPage(
       session.send("Runtime.enable"),
       session.send("Network.enable"),
       session.send("Console.enable"),
-      session.send("Page.overrideUserAgent", { value: USER_AGENT }),
+      session.send("Page.overrideUserAgent", { value: userAgent }),
+      bypassCSP ? session.send("Page.setBypassCSP", { enabled: true }) : null,
       session.send("Page.setBootstrapScript", { source: bootstrapSource() }),
       session.send("Page.setTouchEmulationEnabled", { enabled: touch }),
       // A picker can't open headless; it becomes a `filechooser` event.
@@ -1315,6 +1318,40 @@ async function createPage(
     async setScriptsEnabled(enabled) {
       // The page proxy holds the setting, so a swapped process keeps it.
       await proxy("Emulation.setJavaScriptEnabled", { enabled });
+    },
+    async setUserAgent(value) {
+      userAgent = value ?? USER_AGENT;
+      await updateAll((session) =>
+        session.send("Page.overrideUserAgent", { value: userAgent }),
+      );
+    },
+    async setGeolocation(geolocation) {
+      // compat: WebKit holds the position per context, as Playwright sets it.
+      await connection.browser("Playwright.setGeolocationOverride", {
+        browserContextId,
+        ...(geolocation
+          ? { geolocation: { ...geolocation, timestamp: nowMs() } }
+          : {}),
+      });
+    },
+    async setBypassCSP(enabled) {
+      bypassCSP = enabled;
+      await updateAll((session) =>
+        session.send("Page.setBypassCSP", { enabled }),
+      );
+    },
+    async setIgnoreHTTPSErrors(ignore) {
+      await connection.browser("Playwright.setIgnoreCertificateErrors", {
+        browserContextId,
+        ignore,
+      });
+    },
+    async setHttpCredentials(credentials) {
+      // The page proxy answers the challenge, so a swapped process keeps
+      // them; an empty list declines it.
+      await proxy("Emulation.setAuthCredentials", {
+        credentials: credentials ? [{ ...credentials }] : [],
+      });
     },
     async mouse(input: MouseInput) {
       const modifiers = webkitModifiers(input.modifiers);

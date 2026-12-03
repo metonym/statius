@@ -17,6 +17,8 @@ import type {
   BrowserDriver,
   CDPSession,
   ContextDriver,
+  Geolocation,
+  HttpCredentials,
   PageDriver,
   RouteDecision,
 } from "./driver.ts";
@@ -68,11 +70,65 @@ export interface ContextOptions extends MediaOptions {
    * returned, or the file it saved.
    */
   readonly storageState?: StorageState | string;
+  /** The user agent `navigator` and every request report. */
+  readonly userAgent?: string;
+  /** The position geolocation reports, once the permission is granted. */
+  readonly geolocation?: GeolocationOptions;
+  /** What the pages answer an HTTP authentication challenge with. */
+  readonly httpCredentials?: HttpCredentials;
+  /** Loads HTTPS pages whose certificate doesn't verify. */
+  readonly ignoreHTTPSErrors?: boolean;
+  /** Ignores the pages' Content Security Policy. */
+  readonly bypassCSP?: boolean;
+  /** The attribute `getByTestId` matches, `data-testid` by default. */
+  readonly testIdAttribute?: string;
   /**
    * statius: the context can be kept for the worker's next file with
    * `keep`, on Chromium.
    */
   readonly keepable?: boolean;
+}
+
+export interface GeolocationOptions {
+  readonly latitude: number;
+  readonly longitude: number;
+  /** In meters; 0 by default. */
+  readonly accuracy?: number;
+}
+
+// Kept apart from the options because a test may change them on a
+// context that outlives it.
+interface Settings {
+  readonly userAgent: string | null;
+  readonly geolocation: Geolocation | null;
+  readonly testIdAttribute: string | undefined;
+}
+
+// compat: Playwright's checks and messages.
+function toGeolocation(
+  options: GeolocationOptions | null | undefined,
+): Geolocation | null {
+  if (!options) return null;
+  const { latitude, longitude, accuracy = 0 } = options;
+  if (!(longitude >= -180 && longitude <= 180))
+    throw new Error(
+      "geolocation.longitude: precondition -180 <= LONGITUDE <= 180 failed.",
+    );
+  if (!(latitude >= -90 && latitude <= 90))
+    throw new Error(
+      "geolocation.latitude: precondition -90 <= LATITUDE <= 90 failed.",
+    );
+  if (!(accuracy >= 0))
+    throw new Error("geolocation.accuracy: precondition 0 <= ACCURACY failed.");
+  return { latitude, longitude, accuracy };
+}
+
+function settingsOf(options: ContextOptions): Settings {
+  return {
+    userAgent: options.userAgent ?? null,
+    geolocation: toGeolocation(options.geolocation),
+    testIdAttribute: options.testIdAttribute,
+  };
 }
 
 export interface Session {
@@ -162,6 +218,7 @@ export class BrowserContext implements PageContext {
   }[] = [];
   private readonly routes: RouteEntry[] = [];
   private extraHeaders: Readonly<Record<string, string>>;
+  private settings: Settings;
   private driver: Promise<ContextDriver> | null = null;
   private requestContext: APIRequestContext | null = null;
 
@@ -169,6 +226,7 @@ export class BrowserContext implements PageContext {
     this.session = session;
     this.options = options;
     this.extraHeaders = checkHeaders(options.extraHTTPHeaders ?? {});
+    this.settings = settingsOf(options);
   }
 
   private contextDriver(): Promise<ContextDriver> {
@@ -306,6 +364,7 @@ export class BrowserContext implements PageContext {
         engineSource: this.session.engineSource,
         routes: () => this.routes,
         extraHTTPHeaders: () => this.extraHeaders,
+        testIdAttribute: () => this.settings.testIdAttribute,
       },
       () => this,
     );
@@ -330,6 +389,17 @@ export class BrowserContext implements PageContext {
         : { timezoneId: this.options.timezoneId }),
       media: this.options,
       scriptsEnabled: this.options.javaScriptEnabled ?? true,
+      ...(this.settings.userAgent === null
+        ? {}
+        : { userAgent: this.settings.userAgent }),
+      ...(this.settings.geolocation
+        ? { geolocation: this.settings.geolocation }
+        : {}),
+      ...(this.options.httpCredentials
+        ? { httpCredentials: this.options.httpCredentials }
+        : {}),
+      ignoreHTTPSErrors: this.options.ignoreHTTPSErrors === true,
+      bypassCSP: this.options.bypassCSP === true,
     });
     for (const { script, arg } of this.initScripts)
       await page.addInitScript(script, arg);
@@ -367,6 +437,38 @@ export class BrowserContext implements PageContext {
 
   async setOffline(offline: boolean): Promise<void> {
     for (const page of this.openPages) await page.setOffline(offline);
+  }
+
+  /**
+   * The position geolocation reports on every page, the ones opened later
+   * too; null reports none.
+   */
+  async setGeolocation(geolocation: GeolocationOptions | null): Promise<void> {
+    await this.apply({
+      ...this.settings,
+      geolocation: toGeolocation(geolocation),
+    });
+  }
+
+  /**
+   * statius: sets the user agent, geolocation and test id attribute on a
+   * context that outlives a test, as `hostMode`'s does, open pages too.
+   */
+  async useOptions(options: ContextOptions): Promise<void> {
+    await this.apply(settingsOf(options));
+  }
+
+  // Sends the open pages only what changed.
+  private async apply(after: Settings): Promise<void> {
+    const before = this.settings;
+    this.settings = after;
+    const changed = (key: keyof Settings): boolean =>
+      JSON.stringify(before[key]) !== JSON.stringify(after[key]);
+    for (const { driver } of this.openPages) {
+      if (changed("userAgent")) await driver.setUserAgent(after.userAgent);
+      if (changed("geolocation"))
+        await driver.setGeolocation(after.geolocation);
+    }
   }
 
   /**
@@ -528,8 +630,9 @@ export function createBrowser(session: Session, ownsSession = false): Browser {
   };
   const state = { connected: true };
   return {
+    // A bad option rejects instead of throwing.
     newContext: (options = {}) =>
-      Promise.resolve(track(new BrowserContext(session, options))),
+      Promise.resolve().then(() => track(new BrowserContext(session, options))),
     async newPage(options = {}) {
       // compat: as in Playwright, the page owns its context and closes
       // it too.

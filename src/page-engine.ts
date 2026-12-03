@@ -17,7 +17,7 @@ export type TextMatch = string | { source: string; flags: string };
 /** One step of a Playwright-style locator. */
 export type Step =
   | { kind: "css"; selector: string }
-  | { kind: "testid"; id: TextMatch }
+  | { kind: "testid"; id: TextMatch; attribute: string }
   | {
       kind: "role";
       role: string;
@@ -552,7 +552,7 @@ function applyStep(roots: Scope[], step: Step): Scope[] {
       case "testid":
         out.push(
           ...descendants(root).filter((el) => {
-            const id = el.getAttribute("data-testid");
+            const id = el.getAttribute(step.attribute);
             return id !== null && matches(id, step.id, true);
           }),
         );

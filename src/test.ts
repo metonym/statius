@@ -29,13 +29,14 @@ export {
   type ExpectMatcherState,
   type MatcherReturnType,
 } from "./expect.ts";
-export type {
-  ConsoleMessage,
-  Dialog,
-  FileChooser,
-  FrameLocator,
-  Locator,
-  Page,
+export {
+  type ConsoleMessage,
+  type Dialog,
+  type FileChooser,
+  type FrameLocator,
+  type Locator,
+  type Page,
+  selectors,
 } from "./page.ts";
 export {
   type APIRequest,

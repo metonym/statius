@@ -29,6 +29,7 @@ import type {
   ContextDriver,
   DialogEvent,
   FilePayload,
+  HttpCredentials,
   KeptPage,
   KeyInput,
   MediaState,
@@ -414,6 +415,14 @@ function postBytes(request: JsonRecord): Uint8Array | null {
   return postData === undefined ? null : Buffer.from(postData);
 }
 
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
 const MOUSE_TYPE = {
   move: "mouseMoved",
   down: "mousePressed",
@@ -451,6 +460,11 @@ async function attachPage(
   let mainFrameId = "";
   let globalObject: Promise<string> | null = null;
   let decide: ((request: RouteRequest) => Promise<RouteDecision>) | null = null;
+  let credentials: HttpCredentials | null = null;
+  // compat: a second challenge to a request that got the credentials
+  // means they were wrong, and Playwright cancels it.
+  const authenticated = new Set<string>();
+  let fetchState = "off";
   let networkEnabled = false;
   // Each redirect hop reuses the protocol's requestId, so a hop gets its
   // own id: the requestId, then `requestId#1`, `#2`.
@@ -525,6 +539,9 @@ async function attachPage(
       }
       case "Fetch.requestPaused":
         void answerRequest(params);
+        return;
+      case "Fetch.authRequired":
+        void answerAuth(params);
         return;
       case "Network.requestWillBeSent":
         onRequest(params);
@@ -696,6 +713,49 @@ async function attachPage(
         () => undefined,
       );
     }
+  }
+
+  // compat: as Playwright answers a challenge: the credentials once for
+  // their origin, then cancel.
+  async function answerAuth(params: JsonRecord): Promise<void> {
+    const requestId = text(params, "requestId") ?? "";
+    const url = text(record(params, "request"), "url") ?? "";
+    const given =
+      credentials &&
+      (credentials.origin === undefined ||
+        originOf(url) === credentials.origin.toLowerCase())
+        ? credentials
+        : null;
+    let authChallengeResponse: JsonRecord = { response: "Default" };
+    if (authenticated.has(requestId))
+      authChallengeResponse = { response: "CancelAuth" };
+    else if (given) {
+      authenticated.add(requestId);
+      authChallengeResponse = {
+        response: "ProvideCredentials",
+        username: given.username,
+        password: given.password,
+      };
+    }
+    await direct("Fetch.continueWithAuth", {
+      requestId,
+      authChallengeResponse,
+    }).catch(() => undefined);
+  }
+
+  // Routes and credentials both pause requests in the Fetch domain; it
+  // stays on while either needs it.
+  async function syncFetch(): Promise<void> {
+    const next =
+      credentials !== null ? "auth" : decide !== null ? "route" : "off";
+    if (next === fetchState) return;
+    fetchState = next;
+    if (next === "off") await send("Fetch.disable");
+    else
+      await send("Fetch.enable", {
+        handleAuthRequests: next === "auth",
+        patterns: [{ urlPattern: "*" }],
+      });
   }
 
   async function setNodeFiles(
@@ -881,6 +941,28 @@ async function attachPage(
     async setScriptsEnabled(enabled) {
       await send("Emulation.setScriptExecutionDisabled", { value: !enabled });
     },
+    async setUserAgent(userAgent) {
+      // An empty override restores the browser's own.
+      await send("Emulation.setUserAgentOverride", {
+        userAgent: userAgent ?? "",
+      });
+    },
+    async setGeolocation(geolocation) {
+      if (geolocation)
+        await send("Emulation.setGeolocationOverride", { ...geolocation });
+      else await send("Emulation.clearGeolocationOverride");
+    },
+    async setBypassCSP(enabled) {
+      await send("Page.setBypassCSP", { enabled });
+    },
+    async setIgnoreHTTPSErrors(ignore) {
+      await send("Security.setIgnoreCertificateErrors", { ignore });
+    },
+    async setHttpCredentials(value) {
+      credentials = value;
+      authenticated.clear();
+      await syncFetch();
+    },
     async mouse(input: MouseInput) {
       if (input.type === "wheel") {
         await send("Input.dispatchMouseEvent", {
@@ -964,11 +1046,8 @@ async function attachPage(
       );
     },
     async route(handler) {
-      const enabled = decide !== null;
       decide = handler;
-      if (handler && !enabled)
-        await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
-      else if (!handler && enabled) await send("Fetch.disable");
+      await syncFetch();
     },
     async setExtraHeaders(headers) {
       // The headers belong to the Network domain, which must be on.
