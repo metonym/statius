@@ -42,7 +42,7 @@ import {
   type Response,
   trackNetwork,
 } from "./network.ts";
-import type { Step, TextMatch } from "./page-engine.ts";
+import type { Step, TextMatch, TimingProfile } from "./page-engine.ts";
 import { poll } from "./poll.ts";
 import type { APIRequestContext, StorageState } from "./request.ts";
 import {
@@ -93,6 +93,27 @@ export const selectors = {
 /** How fast a page plays its animations and transitions. */
 export type Motion = "fast" | "real";
 const FAST_MOTION_RATE = 100;
+
+/**
+ * statius: a timing variant. "no-transitions" makes every transition and
+ * animation instant; `{ instant }` only those of the elements the
+ * signature names (`dialog "Edit profile"`, `div.bx--modal`), and their
+ * descendants', the rest as they are.
+ */
+export type Timing = "no-transitions" | { readonly instant: string };
+
+function timingProfile(timing: Timing | null): TimingProfile {
+  if (timing === null) return { kind: "none" };
+  if (timing === "no-transitions") return { kind: "no-transitions" };
+  if (typeof timing === "object" && typeof timing.instant === "string")
+    return { kind: "instant", signature: timing.instant };
+  throw new Error(
+    `timing: ${JSON.stringify(timing)} isn't "no-transitions" or { instant: "<signature>" }`,
+  );
+}
+
+const ANIMATED_SOURCE =
+  "function () { return window.__statius?.animatedElements?.() ?? []; }";
 
 export type WaitState = "attached" | "detached" | "visible" | "hidden";
 export type Modifier = "Shift" | "Control" | "Alt" | "Meta" | "ControlOrMeta";
@@ -425,6 +446,14 @@ export class Page {
   private tracking = false;
   private scriptsEnabled = true;
   private motionRate = 1;
+  private timing: {
+    readonly profile: TimingProfile;
+    readonly record: boolean;
+    /** Names the test it's for, for every document it loads. */
+    readonly run: string;
+  } = { profile: { kind: "none" }, record: false, run: "" };
+  /** What earlier documents in this test recorded as animating. */
+  private animatedBefore: string[] = [];
   private readonly main: Frame;
   private readonly childFrameObjects = new Map<string, Frame>();
 
@@ -434,6 +463,7 @@ export class Page {
     options,
   ) => this.navigate(url, options);
   reload: (options?: NavigateOptions) => Promise<null> = async () => {
+    await this.keepAnimated();
     await this.driver.reload();
     await this.install();
     return null;
@@ -838,6 +868,9 @@ export class Page {
     // at real speed.
     if (this.motionRate !== 1)
       await this.engine("setMotionRate", this.motionRate);
+    const { profile, record, run } = this.timing;
+    if (profile.kind !== "none" || record)
+      await this.engine("setTiming", profile, record, run);
   }
 
   /**
@@ -851,6 +884,47 @@ export class Page {
     await this.engine("setMotionRate", this.motionRate);
   }
 
+  /**
+   * statius: applies a timing variant here and in the documents the page
+   * loads later, or none; with `record`, notes each element that starts a
+   * transition or animation, for `animatedElements`.
+   */
+  async setTiming(timing: Timing | null, record = false): Promise<void> {
+    const profile = timingProfile(timing);
+    const was = this.timing;
+    // A kept host page's engine outlives this Page, so a counter here
+    // could repeat a run it saw.
+    this.timing = { profile, record, run: crypto.randomUUID() };
+    this.animatedBefore = [];
+    const off = profile.kind === "none" && !record;
+    // Most pages are never timed: they need no engine call.
+    if (off && was.profile.kind === "none" && !was.record) return;
+    await this.install();
+    // `install` applies a variant; turning one off needs its own call.
+    if (off) await this.engine("setTiming", profile, false, this.timing.run);
+  }
+
+  /**
+   * statius: the elements that started a transition or animation since
+   * `setTiming(…, true)`, by signature, in the order first seen.
+   */
+  async animatedElements(): Promise<string[]> {
+    const here = this.isClosed()
+      ? []
+      : await this.driver.call(ANIMATED_SOURCE, []).catch(() => []);
+    const all = new Set(this.animatedBefore);
+    if (Array.isArray(here))
+      for (const signature of here)
+        if (typeof signature === "string") all.add(signature);
+    return [...all];
+  }
+
+  // A navigation ends the document's engine and what it recorded.
+  private async keepAnimated(): Promise<void> {
+    if (!this.timing.record) return;
+    this.animatedBefore = await this.animatedElements();
+  }
+
   async navigate(url: string, options: NavigateOptions = {}): Promise<null> {
     // With no base URL, `url` must be absolute, as in Playwright.
     const target = new URL(url, this.owner.baseUrl || undefined).href;
@@ -858,6 +932,7 @@ export class Page {
       options.waitUntil === "networkidle" || options.waitUntil === undefined
         ? "load"
         : options.waitUntil;
+    await this.keepAnimated();
     await this.driver.navigate(target, waitUntil);
     if (waitUntil !== "commit") await this.install();
     return null;
@@ -865,6 +940,7 @@ export class Page {
 
   /** History steps, same-document ones included, wait for the URL to move. */
   private async traverse(delta: number): Promise<null> {
+    await this.keepAnimated();
     const before = this.driver.url();
     await this.driver.call("function (d) { history.go(d); }", [delta]);
     try {

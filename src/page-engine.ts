@@ -86,6 +86,8 @@ interface PageEngine {
     opts: ActionOptions,
     timeout: number,
   ) => Promise<Actionable | { error: string }>;
+  /** What `setTiming` recorded: elements that animated, first seen first. */
+  animatedElements: () => string[];
   ariaSnapshot: (el: Element) => string;
   assert: (
     steps: Step[],
@@ -114,7 +116,17 @@ interface PageEngine {
   runClock: (ms: number) => Promise<void>;
   setClockTime: (time: number) => void;
   setMotionRate: (rate: number) => void;
+  setTiming: (profile: TimingProfile, record: boolean, run: string) => void;
 }
+
+/**
+ * A timing variant: every transition and animation instant, or only
+ * those of the elements a signature names, and their descendants'.
+ */
+export type TimingProfile =
+  | { kind: "none" }
+  | { kind: "no-transitions" }
+  | { kind: "instant"; signature: string };
 
 type Scope = Element | Document;
 
@@ -1395,11 +1407,126 @@ interface ClockState {
   nextId: number;
 }
 
+const INSTANT_ATTRIBUTE = "data-statius-instant";
+const INSTANT_RULES =
+  "transition: none !important; animation-duration: 0s !important; animation-delay: 0s !important;";
+const MARKED = `[${INSTANT_ATTRIBUTE}]`;
+const INSTANT_SHEETS: Record<TimingProfile["kind"], string> = {
+  none: "",
+  "no-transitions": `*, *::before, *::after { ${INSTANT_RULES} }`,
+  instant: `${[MARKED, `${MARKED} *`]
+    .flatMap((s) => [s, `${s}::before`, `${s}::after`])
+    .join(", ")} { ${INSTANT_RULES} }`,
+};
+
+// What finds an element again in a rerun and reads well in a message:
+// its role and name, else its tag and first class.
+function animatedSignature(el: Element): string {
+  const role = getRole(el);
+  if (role !== null && !UNNAMED_CONTAINERS.has(role)) {
+    const name = computeAccessibleName(el).trim();
+    return name ? `${role} ${JSON.stringify(name)}` : role;
+  }
+  const first = el.classList[0];
+  return first ? `${el.localName}.${first}` : el.localName;
+}
+
+// Only one with an end, since finish() throws on one that loops.
+function finishFinite(animation: Animation): void {
+  const end = animation.effect?.getComputedTiming().endTime;
+  if (typeof end === "number" && Number.isFinite(end)) animation.finish();
+}
+
+interface Timing extends Pick<PageEngine, "setTiming" | "animatedElements"> {
+  /** An element started a transition or animation, or `animate` made one. */
+  started: (target: unknown, made?: Animation) => void;
+}
+
+// Timing profiles force the order two animations end in: every
+// transition and animation instant, or one element's, the rest as they
+// are. The rules live in an adopted style sheet, since a host page that
+// swaps the head's styles on mount would drop a <style>. One element's
+// are marked as they start, the first time finished so its end events
+// fire, and instant from the start after.
+function createTiming(): Timing {
+  let profile: TimingProfile = { kind: "none" };
+  let record = false;
+  let current = "";
+  const animated = new Set<string>();
+  let signatures = new WeakMap<Element, string>();
+  const sheet = new CSSStyleSheet();
+  const adopt = (): void => {
+    const adopted = document.adoptedStyleSheets;
+    const has = adopted.includes(sheet);
+    if (profile.kind === "none") {
+      if (has) document.adoptedStyleSheets = adopted.filter((s) => s !== sheet);
+    } else if (!has) document.adoptedStyleSheets = [...adopted, sheet];
+  };
+  const signatureOf = (el: Element): string => {
+    let signature = signatures.get(el);
+    if (signature === undefined) {
+      signature = animatedSignature(el);
+      signatures.set(el, signature);
+    }
+    return signature;
+  };
+  const started = (target: unknown, made?: Animation): void => {
+    if (profile.kind === "none" && !record) return;
+    if (!isElement(target)) return;
+    adopt();
+    if (profile.kind === "no-transitions") {
+      if (made) finishFinite(made);
+      if (!record) return;
+    }
+    const signature = signatureOf(target);
+    if (record) animated.add(signature);
+    if (profile.kind !== "instant") return;
+    if (
+      signature === profile.signature &&
+      !target.hasAttribute(INSTANT_ATTRIBUTE)
+    ) {
+      for (const animation of target.getAnimations({ subtree: true }))
+        finishFinite(animation);
+      target.setAttribute(INSTANT_ATTRIBUTE, "");
+    }
+    if (made && target.closest(MARKED)) finishFinite(made);
+  };
+  for (const type of ["transitionrun", "animationstart"])
+    window.addEventListener(type, (event) => started(event.target), true);
+  return {
+    started,
+    // `run` names the test: a reinstall in the same test keeps what was
+    // recorded and marked.
+    setTiming(next, nextRecord, run) {
+      const same = run === current;
+      profile = next;
+      record = nextRecord;
+      current = run;
+      if (!same) {
+        animated.clear();
+        signatures = new WeakMap();
+        for (const el of document.querySelectorAll(MARKED))
+          el.removeAttribute(INSTANT_ATTRIBUTE);
+      }
+      sheet.replaceSync(INSTANT_SHEETS[profile.kind]);
+      adopt();
+      if (profile.kind === "no-transitions")
+        for (const animation of document.getAnimations())
+          if (
+            !(animation instanceof CSSAnimation) &&
+            !(animation instanceof CSSTransition)
+          )
+            finishFinite(animation);
+    },
+    animatedElements: () => [...animated],
+  };
+}
+
 // Fast motion: animations and transitions play at `rate`, CSS ones from
 // when they're created or start, and Web Animations from `animate`, so a
 // test waits a fraction of the motion it doesn't measure. Timers keep
 // real time: a debounce still orders events as it would.
-function createMotion(): Pick<PageEngine, "setMotionRate"> {
+function createMotion(timing: Timing): Pick<PageEngine, "setMotionRate"> {
   let rate = 1;
   const sped = new WeakSet<Animation>();
   const speed = (animation: Animation): void => {
@@ -1423,6 +1550,7 @@ function createMotion(): Pick<PageEngine, "setMotionRate"> {
     if (!(made instanceof Animation))
       throw new TypeError("animate made no Animation");
     if (rate !== 1) speed(made);
+    timing.started(this, made);
     return made;
   };
   for (const type of ["transitionrun", "animationstart"])
@@ -1583,7 +1711,8 @@ export function installPageEngine(): void {
   if (Reflect.get(window, "__statius")) return;
   const pacer = createFramePacer();
   const clock = createClock();
-  const motion = createMotion();
+  const timing = createTiming();
+  const motion = createMotion(timing);
   const engine: PageEngine = {
     actionPoint: (steps, describe, opts) =>
       actionPoint(pacer, steps, describe, opts),
@@ -1622,6 +1751,8 @@ export function installPageEngine(): void {
     runClock: clock.runClock,
     setClockTime: clock.setClockTime,
     setMotionRate: motion.setMotionRate,
+    setTiming: timing.setTiming,
+    animatedElements: timing.animatedElements,
   };
   Reflect.set(window, "__statius", engine);
 }

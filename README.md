@@ -105,7 +105,7 @@ export { expect };
 The host page sets `window.__host`
 to `{ mount(name, search, keep): Promise<void>, clear(): void }`.
 Between tests, statius unmounts the fixture, lets exit animations end,
-and resets the viewport, emulated media and permissions.
+and resets the viewport, emulated media, timing variant and permissions.
 On Chromium, a worker keeps its loaded host page for its next file,
 with cookies, storage and permissions cleared,
 so only a worker's first file loads it.
@@ -150,6 +150,57 @@ It's per file, not per run: a test that reads an animation,
 a class that lasts only while one runs,
 or focus that moves when one ends would fail at 100x,
 and a run-wide default finds those tests only when they flake.
+
+## Timing profiles
+
+Two overlays closing together can race:
+the lower one restores focus while the upper one still holds it,
+and the test fails only when one ends first, on a retry or in CI.
+`statius test --timing` forces those orders on the first run.
+
+```sh
+statius test --timing ./e2e/modal.test.ts
+```
+
+Each test that passes runs again with every transition
+and animation instant (`no-transitions`),
+then once per element that animated in the first run,
+with only that element's transitions and animations instant
+and the rest as they are.
+An element is named by its role and accessible name,
+else its tag and first class: `dialog "Edit profile"`, `div.bx--modal`.
+The first variant that fails fails the test, named,
+with the test's own error and the line that pins it:
+
+```text
+error: fails with one instant: dialog "Lower"
+
+expect(locator('#open')).toBeFocused() failed
+...
+
+Pin it: test.use({ timing: { instant: 'dialog "Lower"' } })
+```
+
+A test that fails as it is reports its own failure, with no reruns.
+Each run sets up and tears down as a new test does,
+with `beforeEach` and `afterEach`, and its own timeout.
+
+`test.use({ timing })` pins one variant for every run of a test,
+`--timing` or not, in place of a hand-written `transition: none` style:
+
+```ts
+test.use({ timing: "no-transitions" });
+test.use({ timing: { instant: 'dialog "Edit profile"' } });
+```
+
+The variants apply to the page's documents, on Chromium and WebKit,
+through an adopted style sheet that a host page's mount leaves in place,
+and finish Web Animations from `element.animate`.
+In host mode, a variant ends with its test.
+
+A checked test runs 2 + k times, where k is the number of elements that
+animated, and takes as many times as long.
+Run it on the tests a change touches, or nightly, not on every run.
 
 ## Exit codes
 

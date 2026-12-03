@@ -25,7 +25,12 @@ import {
 } from "./context.ts";
 import type { Viewport } from "./driver.ts";
 import { processEnv } from "./env.ts";
-import { DEFAULT_VIEWPORT, type Motion, type Page } from "./page.ts";
+import {
+  DEFAULT_VIEWPORT,
+  type Motion,
+  type Page,
+  type Timing,
+} from "./page.ts";
 import { errorText } from "./poll.ts";
 import { type APIRequestContext, standaloneRequestContext } from "./request.ts";
 import { takeSoftErrors } from "./soft-errors.ts";
@@ -38,6 +43,11 @@ export type UseOptions = ContextOptions & {
    * that doesn't measure them; "real" by default.
    */
   readonly motion?: Motion;
+  /**
+   * statius: pins a timing variant for every run of the test:
+   * "no-transitions", or `{ instant: "<signature>" }` for one element's.
+   */
+  readonly timing?: Timing;
   readonly [option: string]: unknown;
 };
 
@@ -223,6 +233,34 @@ const TEST_TIMEOUT_MS = 30_000;
 // can; the runner catches this one and reports a skip.
 class SkipSignal extends Error {}
 
+/** One run of a test's setup, body and teardown. */
+interface Attempt {
+  readonly error: Error | undefined;
+  readonly skipped: boolean;
+  /** The elements that animated, when the run recorded them. */
+  readonly animated: readonly string[];
+}
+
+function timingName(timing: Timing): string {
+  return timing === "no-transitions"
+    ? "no-transitions"
+    : `one instant: ${timing.instant}`;
+}
+
+function timingPin(timing: Timing): string {
+  if (timing === "no-transitions")
+    return 'test.use({ timing: "no-transitions" })';
+  const quoted = timing.instant.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+  return `test.use({ timing: { instant: '${quoted}' } })`;
+}
+
+// The variant leads the message and the pin ends it, so the test's own
+// error and its code frame stay in between.
+function timingFailure(timing: Timing, error: Error): Error {
+  error.message = `fails with ${timingName(timing)}\n\n${error.message}\n\nPin it: ${timingPin(timing)}`;
+  return error;
+}
+
 function envNumber(name: string, fallback: number): number {
   const value = Number(processEnv()[name]);
   return Number.isFinite(value) && value > 0 ? value : fallback;
@@ -343,6 +381,9 @@ export function createTest(mode: Mode): TestType<Fixtures> {
   const defaultTimeoutMs = envNumber("STATIUS_TEST_TIMEOUT", TEST_TIMEOUT_MS);
   const workers = envNumber("STATIUS_WORKERS", 1);
   const outputDir = env.STATIUS_OUTPUT_DIR ?? "test-results";
+  // Set by `statius test --timing`, through the environment, since bun
+  // test runs this module in its own process.
+  const timingCheck = env.STATIUS_TIMING === "1";
   const file = Bun.main;
 
   try {
@@ -450,16 +491,18 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       bunTest.skip(name, () => {});
       return;
     }
-    const run = async (): Promise<void> => {
-      const chain = scopeChain(scope);
-      const use = chain.reduce<UseOptions>(
-        (merged, s) => ({ ...merged, ...s.use }),
-        {},
-      );
+    const timeoutMs = timeoutOf(scope);
+    const attempt = async (
+      chain: readonly Scope[],
+      use: UseOptions,
+      timing: Timing | null,
+      recording: boolean,
+    ): Promise<Attempt> => {
       const info = makeInfo([...chain.flatMap((s) => s.titles), title], tags);
       const { page, context } = await mode.setup(use, session);
       // Every test, since a kept page may come from a file that differed.
       await page.setMotion(use.motion ?? "real");
+      await page.setTiming(timing, recording);
       const baseURL = use.baseURL ?? baseUrl;
       // compat: as in Playwright, the fixture keeps its own jar, which
       // starts from the `storageState` option.
@@ -482,6 +525,8 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       };
       const teardowns: (() => Promise<void>)[] = [() => request.dispose()];
       let error: unknown;
+      let skipped = false;
+      let animated: readonly string[] = [];
       try {
         for (const definition of definitions) {
           const { name: fixture, value, options } = definition;
@@ -510,11 +555,12 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       } catch (thrown) {
         // bun test can't mark a running test skipped, so it reports a
         // pass; log it, or a skip that shouldn't happen hides as a pass.
-        if (thrown instanceof SkipSignal)
+        if (thrown instanceof SkipSignal) {
+          skipped = true;
           console.log(
             `(skip) ${info.titlePath.join(" > ")}${thrown.message ? `: ${thrown.message}` : ""}`,
           );
-        else error = thrown;
+        } else error = thrown;
       }
       const fixtures = state.running?.fixtures;
       try {
@@ -522,6 +568,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
           for (const s of chain.toReversed())
             for (const hook of s.afterEach) await hook(fixtures, info);
         for (const teardown of teardowns) await teardown();
+        if (recording) animated = await page.animatedElements();
       } catch (thrown) {
         error ??= thrown;
       } finally {
@@ -529,18 +576,68 @@ export function createTest(mode: Mode): TestType<Fixtures> {
         await mode.teardown(page);
       }
       if (error !== undefined)
-        throw error instanceof Error ? error : new Error(errorText(error));
+        return {
+          error: error instanceof Error ? error : new Error(errorText(error)),
+          skipped,
+          animated,
+        };
       const soft = takeSoftErrors();
-      if (soft.length > 0)
-        throw new AggregateError(
-          soft,
-          soft.map((e) => errorText(e)).join("\n\n"),
-        );
+      return {
+        error:
+          soft.length > 0
+            ? new AggregateError(
+                soft,
+                soft.map((e) => errorText(e)).join("\n\n"),
+              )
+            : undefined,
+        skipped,
+        animated,
+      };
     };
-    const timeoutMs = timeoutOf(scope);
+    // Under --timing bun's timeout is off and each run gets its own, so
+    // a test checked 2 + k times has the time of one per run.
+    const timed = async (
+      ...args: Parameters<typeof attempt>
+    ): Promise<Attempt> => {
+      if (!timingCheck) return attempt(...args);
+      const timer = Promise.withResolvers<Attempt>();
+      const id = setTimeout(() => {
+        timer.resolve({
+          error: new Error(`this test timed out after ${timeoutMs}ms`),
+          skipped: false,
+          animated: [],
+        });
+      }, timeoutMs);
+      try {
+        return await Promise.race([attempt(...args), timer.promise]);
+      } finally {
+        clearTimeout(id);
+      }
+    };
+    const run = async (): Promise<void> => {
+      const chain = scopeChain(scope);
+      const use = chain.reduce<UseOptions>(
+        (merged, s) => ({ ...merged, ...s.use }),
+        {},
+      );
+      // A pinned variant is the only one the test runs under.
+      const check = timingCheck && use.timing === undefined;
+      const first = await timed(chain, use, use.timing ?? null, check);
+      if (first.error) throw first.error;
+      if (!check || first.skipped) return;
+      const variants: Timing[] = [
+        "no-transitions",
+        ...first.animated.map((instant) => ({ instant })),
+      ];
+      for (const variant of variants) {
+        const next = await timed(chain, use, variant, false);
+        if (next.error) throw timingFailure(variant, next.error);
+      }
+    };
+    const registered = timingCheck ? 0 : timeoutMs;
     // eslint-disable-next-line bun:test/no-focused-tests -- Playwright's test.only passes through
-    if (kind === "only") bunTest.only(name, run, timeoutMs);
-    else bunTest(name, run, timeoutMs);
+    if (kind === "only") bunTest.only(name, run, registered);
+    else bunTest(name, run, registered);
   }
 
   // compat: as in Playwright, a `test.skip(condition)` in a beforeAll or

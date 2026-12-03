@@ -51,7 +51,7 @@ const SETTLE = `(async () => {
 /**
  * A mode for `createTest` that runs a file's tests on one host page.
  * Between tests it unmounts the fixture, lets exit animations end,
- * releases keys, and resets the viewport, media and permissions.
+ * releases keys, and resets the viewport, media, timing and permissions.
  */
 export function hostMode(options: HostOptions): Mode {
   let context: BrowserContext | undefined;
@@ -196,6 +196,9 @@ export function hostMode(options: HostOptions): Mode {
       // Unmount, then let exit animations end: a portalled tooltip leaves
       // the page only after its fade, and the next test would find it.
       const hosted = await p.evaluate<boolean>(SETTLE);
+      // The kept page keeps its document: a timing variant would carry
+      // over to the next test, and its marks with it.
+      await p.setTiming(null);
       // A key a test left down would stay down for the next.
       if (hosted) await p.keyboard.press("Shift");
       const size = p.viewportSize();

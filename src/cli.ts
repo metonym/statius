@@ -34,7 +34,7 @@ Usage:
                   [--cache-key]
   statius test [--browser chromium|webkit] [--base-url <url>]
                   [--serve <command>] [--workers <n>] [--daemon]
-                  [bun test arguments]
+                  [--timing] [bun test arguments]
   statius daemon [status|stop]
 
 install     download browser builds into the cache (STATIUS_BROWSERS
@@ -53,6 +53,9 @@ test        run bun test with statius preloaded, so files importing
   --daemon    lease Chromium from the machine's daemon, started if none
               runs: browsers and host pages stay warm between runs, at
               most 2 browsers serve every run, and --serve stays up
+  --timing    rerun each passing test with every transition instant,
+              then with each element that animated instant alone; fail
+              it with the first variant that breaks it
   Every other argument goes to bun test: files, -t, --retry, --shard.
 daemon      the daemon's browsers, leases and servers, or stop it; it
             stops itself after 10 idle minutes
@@ -211,6 +214,7 @@ const OWN_OPTIONS = {
   serve: { type: "string" },
   workers: { type: "string" },
   daemon: { type: "boolean" },
+  timing: { type: "boolean" },
 } as const;
 
 async function runTests(args: readonly string[]): Promise<number> {
@@ -296,6 +300,7 @@ async function runTests(args: readonly string[]): Promise<number> {
         ...(daemon
           ? { STATIUS_DAEMON: "1", STATIUS_RUN: `${process.pid}-${nowMs()}` }
           : {}),
+        ...(values.timing === true ? { STATIUS_TIMING: "1" } : {}),
       },
     },
   );

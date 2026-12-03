@@ -78,6 +78,7 @@ export {
   selectors,
   type TextOptions,
   type TimeoutOptions,
+  type Timing,
   type UrlMatch,
   type WaitState,
 } from "./page.ts";
