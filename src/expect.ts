@@ -1,5 +1,6 @@
 // Playwright's `expect`: assertions on locators and pages retry until they
-// pass or time out; any other value goes to bun:test's matchers. `soft`
+// pass or time out; any other value, and a locator or page under a name
+// they have no assertion for, goes to bun:test's matchers. `soft`
 // collects a failure and lets the test go on; `poll` and `toPass` retry
 // a function. `extend` adds matchers, run by bun:test's own `extend`.
 
@@ -188,17 +189,26 @@ export type CustomAssertions<M, Async extends boolean = false> = CustomCalls<
   Async
 > & { readonly not: CustomCalls<M, Async> };
 
+// A locator's or page's own assertions, then bun's matchers under the
+// names they leave, so `toBeEmpty` stays the locator's async one.
+type OwnFirst<A, B> = Omit<A, "not"> & Omit<B, keyof A>;
+
+/** A locator's or page's assertions, then bun's matchers, as in Playwright. */
+export type WithValueAssertions<A, T> = OwnFirst<A, ValueAssertions<T>> & {
+  readonly not: OwnFirst<A, MatchersBuiltin<T>>;
+};
+
 /**
  * What `expect(value)` offers: locator or page assertions for a locator
- * or a page, bun's matchers otherwise, and every kind for `any`, as
- * Playwright's types do.
+ * or a page, with bun's matchers under the other names, bun's matchers
+ * otherwise, and every kind for `any`, as Playwright's types do.
  */
 export type Assertions<T> = 0 extends 1 & T
   ? LocatorAssertions & PageAssertions & ValueAssertions<T>
   : [T] extends [Locator]
-    ? LocatorAssertions
+    ? WithValueAssertions<LocatorAssertions, T>
     : [T] extends [Page]
-      ? PageAssertions
+      ? WithValueAssertions<PageAssertions, T>
       : ValueAssertions<T>;
 
 type ExpectFunction<M> = <T>(
@@ -628,6 +638,33 @@ function valueAssertions<T>(value: T, mode: Mode): ValueAssertions<T> {
   return soften(assertions);
 }
 
+// compat: Playwright's `expect` on a locator or page has the generic
+// matchers too (`toBe`, `toBeTruthy`, `toBeInstanceOf`), so a name the
+// locator or page has no assertion for goes to bun:test's.
+function withValues<A extends object>(own: A, values: object): A {
+  return new Proxy(own, {
+    get(target, name) {
+      if (name === "not") {
+        const ownNot: unknown = Reflect.get(target, name);
+        const valuesNot: unknown = Reflect.get(values, name);
+        return isObject(ownNot) && isObject(valuesNot)
+          ? withValues(ownNot, valuesNot)
+          : ownNot;
+      }
+      if (Reflect.has(target, name)) return Reflect.get(target, name);
+      // compat: read with `values` as receiver, since Bun's matcher
+      // getters (`resolves`) reject a Proxy.
+      const property: unknown = Reflect.get(values, name);
+      if (typeof property !== "function") return property;
+      return (...args: unknown[]): unknown =>
+        Reflect.apply(property, values, args);
+    },
+    has(target, name) {
+      return Reflect.has(target, name) || Reflect.has(values, name);
+    },
+  });
+}
+
 function toMessage(message: MessageArg | undefined): string | undefined {
   return typeof message === "string" ? message : message?.message;
 }
@@ -641,9 +678,15 @@ function createExpectFunction<M>(
     const mode: Mode = { soft, timeoutMs, message: toMessage(message) };
     const assertions =
       value instanceof Locator
-        ? locatorAssertions(value, mode, false)
+        ? withValues(
+            locatorAssertions(value, mode, false),
+            valueAssertions(value, mode),
+          )
         : value instanceof Page
-          ? pageAssertions(value, mode, false)
+          ? withValues(
+              pageAssertions(value, mode, false),
+              valueAssertions(value, mode),
+            )
           : valueAssertions(value, mode);
     return asAssertions<T, M>(
       keys.size === 0 && LATEST_KEYS.size === 0

@@ -41,6 +41,7 @@ export {
   type PageAssertions,
   type PollAssertions,
   type ValueAssertions,
+  type WithValueAssertions,
 } from "./expect.ts";
 export {
   type HostFixture,

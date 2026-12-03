@@ -2027,6 +2027,20 @@ export class Locator {
   async highlight(): Promise<void> {}
 }
 
+// A failing matcher shows a page as its URL and a locator as its
+// selector, as Playwright's does, not every field. Set on the prototypes,
+// since a computed method name fails isolatedDeclarations.
+Object.defineProperty(Page.prototype, Bun.inspect.custom, {
+  value(this: Page): string {
+    return `Page(${this.url()})`;
+  },
+});
+Object.defineProperty(Locator.prototype, Bun.inspect.custom, {
+  value(this: Locator): string {
+    return this.description;
+  },
+});
+
 /**
  * Playwright's FrameLocator, for same-origin iframes: its locators resolve
  * inside the frame's document.
