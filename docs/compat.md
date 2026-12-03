@@ -63,6 +63,14 @@ Where bun test or the browsers work differently, it does what follows.
   a `Date`, `Map` or class instance arrives as a plain object.
   In `hostMode`, what a test exposed is gone when it ends,
   as in Playwright, where each test gets a new context.
+- **HTML5 drag and drop runs in the browser's own drag loop.**
+  Playwright intercepts Chromium's drag
+  and replays it with `Input.dispatchDragEvent`;
+  the headless shell statius runs drags by itself, so `dragTo`,
+  `dragAndDrop` and `page.mouse` fire the same `dragstart`, `dragover`,
+  `drop` and `dragend` without it.
+  On WebKit, after an HTML5 drop, the page's next press fires
+  `mousedown` but no `pointerdown`, as it does under Playwright.
 - **Firefox isn't supported.**
 
 ## The network
@@ -143,8 +151,6 @@ Each throws or is absent until it lands:
   `page` and `close` work.
 - **Page events:** `download`, `websocket`, `worker`.
 - **Calls into the test:** `addLocatorHandler`.
-- **Actions:** `dragTo`, `dragAndDrop`;
-  `page.mouse` can drag step by step.
 - **Context options:** `serviceWorkers`.
   `userAgent`, `geolocation`, `httpCredentials`, `ignoreHTTPSErrors`,
   `bypassCSP` and `testIdAttribute` work.

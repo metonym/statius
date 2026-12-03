@@ -58,6 +58,7 @@ export {
   type ContextEventMap,
   DEFAULT_VIEWPORT,
   type Dialog,
+  type DragOptions,
   type FileChooser,
   type FileInput,
   type FilePayloadInput,

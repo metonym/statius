@@ -108,6 +108,18 @@ export interface ClickOptions {
   readonly noWaitAfter?: boolean;
 }
 
+export interface DragOptions {
+  readonly force?: boolean;
+  /** Where to press, from the source's top left; its center when absent. */
+  readonly sourcePosition?: { readonly x: number; readonly y: number };
+  /** Where to release, from the target's top left; its center when absent. */
+  readonly targetPosition?: { readonly x: number; readonly y: number };
+  /** Mouse moves from the source to the target. */
+  readonly steps?: number;
+  readonly timeout?: number;
+  readonly trial?: boolean;
+}
+
 export interface FilterOptions {
   readonly hasText?: string | RegExp;
   readonly hasNotText?: string | RegExp;
@@ -1140,6 +1152,15 @@ export class Page {
   hover(selector: string, options?: ClickOptions): Promise<void> {
     return this.locator(selector).first().hover(options);
   }
+  dragAndDrop(
+    source: string,
+    target: string,
+    options?: DragOptions,
+  ): Promise<void> {
+    return this.locator(source)
+      .first()
+      .dragTo(this.locator(target).first(), options);
+  }
   focus(selector: string): Promise<void> {
     return this.locator(selector).first().focus();
   }
@@ -1785,6 +1806,39 @@ export class Locator {
     await this.pageRef.withModifiers(options.modifiers, () =>
       this.pageRef.mouse.move(x, y),
     );
+  }
+  /**
+   * Presses the mouse on this element, moves it to `target` and releases
+   * it there; a draggable source drags with HTML5 drag and drop.
+   */
+  async dragTo(target: Locator, options: DragOptions = {}): Promise<void> {
+    if (target.pageRef !== this.pageRef)
+      throw new Error(
+        `${this.description}.dragTo: the target is on another page`,
+      );
+    const mouse = this.pageRef.mouse;
+    const deadline = nowMs() + (options.timeout ?? ACTION_TIMEOUT_MS);
+    const from = await this.actionPoint({
+      ...(options.force === undefined ? {} : { force: options.force }),
+      ...(options.sourcePosition ? { position: options.sourcePosition } : {}),
+      timeout: deadline - nowMs(),
+    });
+    if (!options.trial) {
+      await mouse.move(from.x, from.y);
+      await mouse.down();
+    }
+    // compat: a target that never becomes actionable leaves the button
+    // held, as Playwright's does.
+    const to = await target.actionPoint({
+      ...(options.force === undefined ? {} : { force: options.force }),
+      ...(options.targetPosition ? { position: options.targetPosition } : {}),
+      timeout: Math.max(0, deadline - nowMs()),
+    });
+    if (options.trial) return;
+    await mouse.move(to.x, to.y, {
+      ...(options.steps === undefined ? {} : { steps: options.steps }),
+    });
+    await mouse.up();
   }
   async focus(options?: TimeoutOptions): Promise<void> {
     await this.evaluate((el: HTMLElement) => el.focus(), undefined, options);
