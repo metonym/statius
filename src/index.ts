@@ -18,6 +18,7 @@ export {
   createSession,
   type Session,
 } from "./context.ts";
+export type { Cookie, SetCookie } from "./cookies.ts";
 export type {
   ColorScheme,
   Contrast,
@@ -72,6 +73,16 @@ export {
   type UrlMatch,
   type WaitState,
 } from "./page.ts";
+export {
+  type APIRequest,
+  type APIRequestContext,
+  type APIResponse,
+  type FilePart,
+  type NewContextOptions,
+  request,
+  type RequestOptions,
+  type StorageState,
+} from "./request.ts";
 export {
   type FetchedResponse,
   type FulfillOptions,

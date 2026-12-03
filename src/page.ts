@@ -5,6 +5,7 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 
+import type { Cookie, SetCookie } from "./cookies.ts";
 import type {
   Box,
   CDPSession,
@@ -30,6 +31,7 @@ import {
 } from "./network.ts";
 import type { Step, TextMatch } from "./page-engine.ts";
 import { poll } from "./poll.ts";
+import type { APIRequestContext, StorageState } from "./request.ts";
 import {
   checkHeaders,
   decideRoute,
@@ -188,6 +190,16 @@ export interface PageContext {
   newCDPSession(page: Page): Promise<CDPSession>;
   newPage(): Promise<Page>;
   pages(): Page[];
+  /** HTTP requests that share the context's cookies. */
+  readonly request: APIRequestContext;
+  cookies(urls?: string | readonly string[]): Promise<Cookie[]>;
+  addCookies(cookies: readonly SetCookie[]): Promise<void>;
+  clearCookies(filter?: {
+    readonly name?: string | RegExp;
+    readonly domain?: string | RegExp;
+    readonly path?: string | RegExp;
+  }): Promise<void>;
+  storageState(options?: { readonly path?: string }): Promise<StorageState>;
   close(): Promise<void>;
 }
 
@@ -413,6 +425,11 @@ export class Page {
 
   context(): PageContext {
     return this.contextRef();
+  }
+
+  /** The context's `request`: its cookies, both ways. */
+  get request(): APIRequestContext {
+    return this.contextRef().request;
   }
 
   private emit<K extends keyof PageEventMap>(

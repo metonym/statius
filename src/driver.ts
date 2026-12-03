@@ -249,8 +249,26 @@ export interface PageDriver {
   close(runBeforeUnload: boolean): Promise<void>;
 }
 
+/** A cookie as Playwright reports it. */
+export interface Cookie {
+  readonly name: string;
+  readonly value: string;
+  /** A leading dot covers subdomains; without one, the host only. */
+  readonly domain: string;
+  readonly path: string;
+  /** Unix time in seconds; -1 for a session cookie. */
+  readonly expires: number;
+  readonly httpOnly: boolean;
+  readonly secure: boolean;
+  readonly sameSite: "Strict" | "Lax" | "None";
+}
+
 export interface ContextDriver {
   newPage(): Promise<PageDriver>;
+  /** Every cookie in the context's jar. */
+  cookies(): Promise<readonly Cookie[]>;
+  addCookies(cookies: readonly Cookie[]): Promise<void>;
+  clearCookies(): Promise<void>;
   grantPermissions(
     permissions: readonly string[],
     origin: string,

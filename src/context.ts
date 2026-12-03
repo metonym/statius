@@ -7,12 +7,20 @@ import { join } from "node:path";
 
 import type { BrowserName } from "./browsers.ts";
 import { connectChromium } from "./chromium.ts";
+import {
+  type Cookie,
+  filterCookies,
+  type SetCookie,
+  toCookies,
+} from "./cookies.ts";
 import type {
   BrowserDriver,
   CDPSession,
   ContextDriver,
   PageDriver,
+  RouteDecision,
 } from "./driver.ts";
+import { isRecord } from "./json.ts";
 import type * as PageEngineModule from "./page-engine.ts";
 import {
   DEFAULT_VIEWPORT,
@@ -20,6 +28,13 @@ import {
   Page,
   type PageContext,
 } from "./page.ts";
+import {
+  type APIRequestContext,
+  createRequestContext,
+  readStorageState,
+  type StorageState,
+  writeStorageState,
+} from "./request.ts";
 import {
   checkHeaders,
   removeRoutes,
@@ -48,6 +63,11 @@ export interface ContextOptions extends MediaOptions {
   readonly javaScriptEnabled?: boolean;
   /** Headers every request from the context's pages carries. */
   readonly extraHTTPHeaders?: Readonly<Record<string, string>>;
+  /**
+   * Cookies and local storage to start with: what `storageState()`
+   * returned, or the file it saved.
+   */
+  readonly storageState?: StorageState | string;
   /**
    * statius: the context can be kept for the worker's next file with
    * `keep`, on Chromium.
@@ -143,6 +163,7 @@ export class BrowserContext implements PageContext {
   private readonly routes: RouteEntry[] = [];
   private extraHeaders: Readonly<Record<string, string>>;
   private driver: Promise<ContextDriver> | null = null;
+  private requestContext: APIRequestContext | null = null;
 
   constructor(session: Session, options: ContextOptions = {}) {
     this.session = session;
@@ -160,8 +181,83 @@ export class BrowserContext implements PageContext {
             : { locale: this.options.locale }),
           keepable: this.options.keepable === true,
         }),
-      );
+      )
+      .then(async (driver) => {
+        const { storageState } = this.options;
+        if (storageState !== undefined)
+          await loadStorageState(driver, await readStorageState(storageState));
+        return driver;
+      });
     return this.driver;
+  }
+
+  /**
+   * HTTP requests from the test that share this context's cookies both
+   * ways, as Playwright's `context.request`.
+   */
+  get request(): APIRequestContext {
+    this.requestContext ??= createRequestContext({
+      baseURL: () =>
+        this.options.baseURL ?? (this.session.baseUrl || undefined),
+      extraHTTPHeaders: () => this.extraHeaders,
+      cookies: () => this.cookies(),
+      addCookies: async (cookies) => {
+        await (await this.contextDriver()).addCookies(cookies);
+      },
+      storageState: () => this.storageState(),
+    });
+    return this.requestContext;
+  }
+
+  /** The context's cookies, or those any of `urls` would send. */
+  async cookies(urls: string | readonly string[] = []): Promise<Cookie[]> {
+    const all = await (await this.contextDriver()).cookies();
+    return filterCookies(all, typeof urls === "string" ? [urls] : urls);
+  }
+
+  async addCookies(cookies: readonly SetCookie[]): Promise<void> {
+    await (await this.contextDriver()).addCookies(toCookies(cookies));
+  }
+
+  /** Clears every cookie, or those that match each filter given. */
+  async clearCookies(filter: CookieFilter = {}): Promise<void> {
+    const driver = await this.contextDriver();
+    const { name, domain, path } = filter;
+    if (name === undefined && domain === undefined && path === undefined) {
+      await driver.clearCookies();
+      return;
+    }
+    const all = await driver.cookies();
+    const kept = all.filter(
+      (c) =>
+        !(
+          matches(name, c.name) &&
+          matches(domain, c.domain) &&
+          matches(path, c.path)
+        ),
+    );
+    await driver.clearCookies();
+    if (kept.length > 0) await driver.addCookies(kept);
+  }
+
+  /**
+   * The context's cookies, and the local storage of each origin its
+   * open pages show; with `path`, saved there as JSON too.
+   */
+  async storageState(
+    options: { readonly path?: string } = {},
+  ): Promise<StorageState> {
+    const cookies = await this.cookies();
+    const origins = new Map<string, StorageState["origins"][number]>();
+    for (const page of this.openPages) {
+      const storage = await page.evaluate(READ_LOCAL_STORAGE).catch(() => null);
+      if (isOriginStorage(storage) && !origins.has(storage.origin))
+        origins.set(storage.origin, storage);
+    }
+    return writeStorageState(
+      { cookies, origins: [...origins.values()] },
+      options.path,
+    );
   }
 
   async newPage(): Promise<Page> {
@@ -334,11 +430,79 @@ export class BrowserContext implements PageContext {
 
   async close(): Promise<void> {
     for (const listener of this.closeListeners.splice(0)) listener();
+    await this.requestContext?.dispose();
+    this.requestContext = null;
     await Promise.all(this.openPages.splice(0).map((page) => page.close()));
     if (!this.driver) return;
     const driver = this.driver;
     this.driver = null;
     await (await driver).dispose();
+  }
+}
+
+interface CookieFilter {
+  readonly name?: string | RegExp;
+  readonly domain?: string | RegExp;
+  readonly path?: string | RegExp;
+}
+
+function matches(filter: string | RegExp | undefined, value: string): boolean {
+  if (filter === undefined) return true;
+  return typeof filter === "string" ? filter === value : filter.test(value);
+}
+
+// A source string, since it runs in the page; it skips an opaque origin,
+// such as about:blank's, because reading its storage throws.
+const READ_LOCAL_STORAGE = `(() => {
+  if (location.origin === "null" || localStorage.length === 0) return null;
+  return {
+    origin: location.origin,
+    localStorage: Object.keys(localStorage).map((name) => ({
+      name,
+      value: localStorage.getItem(name) ?? "",
+    })),
+  };
+})()`;
+
+function isOriginStorage(
+  value: unknown,
+): value is StorageState["origins"][number] {
+  return (
+    isRecord(value) &&
+    typeof value.origin === "string" &&
+    Array.isArray(value.localStorage)
+  );
+}
+
+// As Playwright loads it: cookies straight into the jar, and each
+// origin's items set from a page the route answers with an empty
+// document, so no server needs to be up.
+async function loadStorageState(
+  driver: ContextDriver,
+  state: StorageState,
+): Promise<void> {
+  if (state.cookies.length > 0)
+    await driver.addCookies(toCookies(state.cookies));
+  const origins = state.origins.filter((o) => o.localStorage.length > 0);
+  if (origins.length === 0) return;
+  const empty: RouteDecision = {
+    kind: "fulfill",
+    status: 200,
+    headers: { "content-type": "text/html" },
+    body: new Uint8Array(),
+  };
+  const page = await driver.newPage();
+  try {
+    await page.route(() => Promise.resolve(empty));
+    for (const { origin, localStorage } of origins) {
+      await page.navigate(origin, "load");
+      await page.call(
+        "(items) => { for (const { name, value } of items) localStorage.setItem(name, value); }",
+        [localStorage],
+      );
+    }
+  } finally {
+    await page.close(false);
   }
 }
 

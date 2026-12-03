@@ -27,6 +27,7 @@ import type { Viewport } from "./driver.ts";
 import { processEnv } from "./env.ts";
 import { DEFAULT_VIEWPORT, type Motion, type Page } from "./page.ts";
 import { errorText } from "./poll.ts";
+import { type APIRequestContext, standaloneRequestContext } from "./request.ts";
 import { takeSoftErrors } from "./soft-errors.ts";
 
 /** What `test.use` sets: context options, and option fixtures by name. */
@@ -49,6 +50,8 @@ export interface WorkerFixtures {
 export interface Fixtures extends WorkerFixtures {
   readonly page: Page;
   readonly context: BrowserContext;
+  /** HTTP requests with their own cookies, not the context's. */
+  readonly request: APIRequestContext;
   readonly baseURL: string;
   readonly viewport: Viewport | null;
   readonly isMobile: boolean;
@@ -457,16 +460,27 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       const { page, context } = await mode.setup(use, session);
       // Every test, since a kept page may come from a file that differed.
       await page.setMotion(use.motion ?? "real");
+      const baseURL = use.baseURL ?? baseUrl;
+      // compat: as in Playwright, the fixture keeps its own jar, which
+      // starts from the `storageState` option.
+      const request = standaloneRequestContext({
+        ...(baseURL ? { baseURL } : {}),
+        ...(use.extraHTTPHeaders
+          ? { extraHTTPHeaders: use.extraHTTPHeaders }
+          : {}),
+        ...(use.storageState ? { storageState: use.storageState } : {}),
+      });
       const record: Record<string, unknown> = {
         ...workerFixtures,
         page,
         context,
-        baseURL: use.baseURL ?? baseUrl,
+        request,
+        baseURL,
         viewport: use.viewport === undefined ? DEFAULT_VIEWPORT : use.viewport,
         isMobile: use.isMobile ?? false,
         hasTouch: use.hasTouch ?? false,
       };
-      const teardowns: (() => Promise<void>)[] = [];
+      const teardowns: (() => Promise<void>)[] = [() => request.dispose()];
       let error: unknown;
       try {
         for (const definition of definitions) {

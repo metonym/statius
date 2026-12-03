@@ -37,6 +37,13 @@ export type {
   Locator,
   Page,
 } from "./page.ts";
+export {
+  type APIRequest,
+  type APIRequestContext,
+  type APIResponse,
+  request,
+  type StorageState,
+} from "./request.ts";
 export type { Route } from "./route.ts";
 export type {
   Fixtures as PlaywrightTestArgs,

@@ -21,6 +21,7 @@ import {
   launchChromium,
   type RunningChromium,
 } from "./chromium-launch.ts";
+import { protocolCookies } from "./cookies.ts";
 import { leaseChromium } from "./daemon-client.ts";
 import type {
   Box,
@@ -338,6 +339,21 @@ function createContext(
       );
       release();
       return Promise.resolve();
+    },
+    async cookies() {
+      const reply = await connection.browser("Storage.getCookies", {
+        browserContextId,
+      });
+      return protocolCookies(reply, 1);
+    },
+    async addCookies(cookies) {
+      await connection.browser("Storage.setCookies", {
+        cookies,
+        browserContextId,
+      });
+    },
+    async clearCookies() {
+      await connection.browser("Storage.clearCookies", { browserContextId });
     },
     async grantPermissions(permissions, origin) {
       await connection.browser("Browser.grantPermissions", {

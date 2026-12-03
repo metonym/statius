@@ -6,6 +6,7 @@
 // rest, wrapped in `Target.sendMessageToTarget`; a navigation to another
 // site swaps that process, so the target changes under the page.
 
+import { protocolCookies } from "./cookies.ts";
 import type {
   Box,
   BrowserDriver,
@@ -241,6 +242,28 @@ function createContext(
       pages.add(page);
       page.driver.on("detached", () => pages.delete(page));
       return page.driver;
+    },
+    async cookies() {
+      const reply = await connection.browser("Playwright.getAllCookies", {
+        browserContextId,
+      });
+      return protocolCookies(reply, 1000);
+    },
+    async addCookies(cookies) {
+      await connection.browser("Playwright.setCookies", {
+        // WebKit counts expiry in milliseconds, and flags a session cookie.
+        cookies: cookies.map((c) => ({
+          ...c,
+          expires: c.expires === -1 ? -1 : c.expires * 1000,
+          session: c.expires === -1,
+        })),
+        browserContextId,
+      });
+    },
+    async clearCookies() {
+      await connection.browser("Playwright.deleteAllCookies", {
+        browserContextId,
+      });
     },
     async grantPermissions(names, origin) {
       const granted = new Set(permissions.get(origin));

@@ -64,6 +64,23 @@ Where bun test or the browsers work differently, it does what follows.
   `serverAddr()` or `securityDetails()`.**
 - **`failure().errorText` is the browser's own,** as in Playwright:
   `net::ERR_CONNECTION_REFUSED` on Chromium, WebKit's message on WebKit.
+- **An `APIRequestContext` sends with Bun's `fetch`,**
+  so its requests carry Bun's user agent, not the browser's.
+  It has no `ignoreHTTPSErrors`, `httpCredentials`, `proxy`,
+  `maxRetries` or `clientCertificates`,
+  `fetch` takes a URL and not a `Request`,
+  and a timeout throws `Request timed out after <n>ms`.
+- **There's no `playwright` fixture;**
+  `import { request } from "@playwright/test"` gives
+  `request.newContext()`.
+- **`storageState()` saves the local storage of the origins the
+  context's open pages show,** where Playwright also saves origins its
+  pages left.
+  It saves no IndexedDB.
+- **`hostMode` throws on the `storageState` option:**
+  its tests share one context, kept warm across files,
+  so there's no fresh context to load a state into.
+  Add the cookies with `context.addCookies` instead.
 
 ## Assertions
 
@@ -92,10 +109,9 @@ Each throws or is absent until it lands:
 - **Visual comparison:** `toHaveScreenshot`, `toMatchSnapshot`.
   `page.screenshot()` and `locator.screenshot()` work.
 - **Network:** `routeFromHAR`, `route.fallback()`, `route`'s `times`,
-  the `request` fixture (`APIRequestContext`),
   the context's `request` and `response` events.
-  `page.route`, `context.route`, `setExtraHTTPHeaders`
-  and the page's network events work.
+  `page.route`, `context.route`, `setExtraHTTPHeaders`,
+  the page's network events and `APIRequestContext` work.
 - **Frames:** `page.frames()`, `mainFrame()`, `frame()`;
   `frameLocator` and `contentFrame()` work.
 - **More pages:** `popup` events and `opener()`;
@@ -105,9 +121,8 @@ Each throws or is absent until it lands:
   `exposeBinding`, `addLocatorHandler`.
 - **Actions:** `dragTo`, `dragAndDrop`;
   `page.mouse` can drag step by step.
-- **Context options:** `storageState`, `userAgent`, `geolocation`,
-  `httpCredentials`, `ignoreHTTPSErrors`, `bypassCSP`,
-  `serviceWorkers`, `testIdAttribute`.
+- **Context options:** `userAgent`, `geolocation`, `httpCredentials`,
+  `ignoreHTTPSErrors`, `bypassCSP`, `serviceWorkers`, `testIdAttribute`.
 - **Artifacts:** traces, video, `page.pdf()`, JS and CSS coverage.
 - **Tooling:** UI mode, codegen, the HTML reporter;
   bun test's console and JUnit reporters stand in.

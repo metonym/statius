@@ -140,6 +140,12 @@ export function hostMode(options: HostOptions): Mode {
       mounted = null;
     },
     async setup(use, session) {
+      // compat: the file's tests share one context, kept warm across
+      // files, so there's no fresh context for a state to load into.
+      if (use.storageState !== undefined)
+        throw new Error(
+          "hostMode: storageState needs a fresh context per test; use freshMode, or add the cookies with context.addCookies",
+        );
       page ??= await open(use, session);
       if (!context) throw new Error("hostMode: the file's context closed");
       const viewport = use.viewport ?? DEFAULT_VIEWPORT;
