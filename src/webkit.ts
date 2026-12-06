@@ -6,6 +6,7 @@
 // rest, wrapped in `Target.sendMessageToTarget`; a navigation to another
 // site swaps that process, so the target changes under the page.
 
+import { mapLimit } from "./bounded.ts";
 import { protocolCookies } from "./cookies.ts";
 import type {
   Box,
@@ -41,6 +42,10 @@ import {
 } from "./json.ts";
 import { createRpcChannel, type RpcChannel } from "./rpc.ts";
 import { launchWebKit } from "./webkit-launch.ts";
+
+// Protocol commands sent to a browser at once: one per context, page or
+// setting, a few dozen at most, so every one still goes at once.
+const COMMANDS_AT_ONCE = 64;
 
 type Send = (method: string, params?: JsonRecord) => Promise<JsonRecord>;
 type Handler = (method: string, params: JsonRecord) => void;
@@ -226,12 +231,10 @@ export async function connectWebKit(): Promise<BrowserDriver> {
       return createContext(connection, id, () => contexts.delete(id));
     },
     async disconnect() {
-      await Promise.all(
-        [...contexts].map((browserContextId) =>
-          connection
-            .browser("Playwright.deleteContext", { browserContextId })
-            .catch(() => undefined),
-        ),
+      await mapLimit([...contexts], COMMANDS_AT_ONCE, (browserContextId) =>
+        connection
+          .browser("Playwright.deleteContext", { browserContextId })
+          .catch(() => undefined),
       );
       contexts.clear();
       await connection.close();
@@ -330,14 +333,14 @@ function createContext(
       }
       const all = [...granted];
       permissions.set(origin, all);
-      await Promise.all([...pages].map((page) => page.grant(origin, all)));
+      await mapLimit([...pages], COMMANDS_AT_ONCE, (page) =>
+        page.grant(origin, all),
+      );
     },
     async clearPermissions() {
       permissions.clear();
-      await Promise.all(
-        [...pages].map((page) =>
-          page.resetPermissions().catch(() => undefined),
-        ),
+      await mapLimit([...pages], COMMANDS_AT_ONCE, (page) =>
+        page.resetPermissions().catch(() => undefined),
       );
     },
     async dispose() {
@@ -738,10 +741,8 @@ async function createPage(
   }
 
   function applySettings(session: TargetSession): Promise<unknown> {
-    return Promise.all(
-      settings(mobile).map(([setting, value]) =>
-        session.send("Page.overrideSetting", { setting, value }),
-      ),
+    return mapLimit(settings(mobile), COMMANDS_AT_ONCE, ([setting, value]) =>
+      session.send("Page.overrideSetting", { setting, value }),
     );
   }
 

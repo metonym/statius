@@ -6,6 +6,7 @@
 import { join } from "node:path";
 
 import type { BindingCallback } from "./binding.ts";
+import { mapLimit } from "./bounded.ts";
 import type { BrowserName } from "./browsers.ts";
 import { connectChromium } from "./chromium.ts";
 import {
@@ -51,6 +52,10 @@ import {
 } from "./route.ts";
 import { fromPage } from "./serialize.ts";
 import { connectWebKit } from "./webkit.ts";
+
+// Calls made on a context's open pages at once: a test opens a few, so
+// every page, closing ones too, still gets its call at once.
+const PAGES_AT_ONCE = 64;
 
 export type { CDPSession } from "./driver.ts";
 
@@ -200,8 +205,8 @@ export function createSession(
     async end() {
       const open = [...drivers.values()];
       drivers.clear();
-      await Promise.all(
-        open.map((driver) => driver.then((d) => d.disconnect())),
+      await mapLimit(open, PAGES_AT_ONCE, (driver) =>
+        driver.then((d) => d.disconnect()),
       );
     },
   };
@@ -392,7 +397,7 @@ export class BrowserContext implements PageContext {
     }
     for (const listener of this.closeListeners.splice(0)) listener();
     const others = this.openPages.splice(0).filter((p) => p !== page);
-    await Promise.all(others.map((other) => other.close()));
+    await mapLimit(others, PAGES_AT_ONCE, (other) => other.close());
     this.driver = null;
     await driver.keep(page.driver);
   }
@@ -560,7 +565,9 @@ export class BrowserContext implements PageContext {
         `Function "${name}" has been already registered in one of the pages`,
       );
     this.bindings.set(name, callback);
-    await Promise.all(this.openPages.map((page) => page.installBinding(name)));
+    await mapLimit(this.openPages, PAGES_AT_ONCE, (page) =>
+      page.installBinding(name),
+    );
   }
 
   /** `exposeBinding` for a function that takes the page's arguments only. */
@@ -579,8 +586,8 @@ export class BrowserContext implements PageContext {
     const names = [...this.bindings.keys()];
     this.bindings.clear();
     if (names.length > 0)
-      await Promise.all(
-        this.openPages.map((page) => page.removeBindings(names)),
+      await mapLimit(this.openPages, PAGES_AT_ONCE, (page) =>
+        page.removeBindings(names),
       );
   }
 
@@ -626,17 +633,17 @@ export class BrowserContext implements PageContext {
    */
   async route(url: string | RegExp, handler: RouteHandler): Promise<void> {
     this.routes.unshift(routeEntry(url, handler));
-    await Promise.all(this.openPages.map((page) => page.syncRoutes()));
+    await mapLimit(this.openPages, PAGES_AT_ONCE, (page) => page.syncRoutes());
   }
 
   async unroute(url: string | RegExp, handler?: RouteHandler): Promise<void> {
     removeRoutes(this.routes, url, handler);
-    await Promise.all(this.openPages.map((page) => page.syncRoutes()));
+    await mapLimit(this.openPages, PAGES_AT_ONCE, (page) => page.syncRoutes());
   }
 
   async unrouteAll(): Promise<void> {
     this.routes.length = 0;
-    await Promise.all(this.openPages.map((page) => page.syncRoutes()));
+    await mapLimit(this.openPages, PAGES_AT_ONCE, (page) => page.syncRoutes());
   }
 
   /**
@@ -647,7 +654,7 @@ export class BrowserContext implements PageContext {
     headers: Readonly<Record<string, string>>,
   ): Promise<void> {
     this.extraHeaders = checkHeaders(headers);
-    await Promise.all(this.openPages.map((page) => page.syncHeaders()));
+    await mapLimit(this.openPages, PAGES_AT_ONCE, (page) => page.syncHeaders());
   }
 
   /** The page's DevTools session: Chromium only, as in Playwright. */
@@ -685,7 +692,9 @@ export class BrowserContext implements PageContext {
     for (const listener of this.closeListeners.splice(0)) listener();
     await this.requestContext?.dispose();
     this.requestContext = null;
-    await Promise.all(this.openPages.splice(0).map((page) => page.close()));
+    await mapLimit(this.openPages.splice(0), PAGES_AT_ONCE, (page) =>
+      page.close(),
+    );
     const driver = this.driver;
     this.driver = null;
     if (driver) await (await driver).dispose();
@@ -797,7 +806,7 @@ export function createBrowser(session: Session, ownsSession = false): Browser {
     browserType: () => ({ name: () => session.browserName }),
     isConnected: () => state.connected,
     async close() {
-      await Promise.all([...open].map((context) => context.close()));
+      await mapLimit([...open], PAGES_AT_ONCE, (context) => context.close());
       if (!ownsSession) return;
       state.connected = false;
       await session.end();

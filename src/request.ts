@@ -3,6 +3,7 @@
 // jar both ways; `request.newContext()` and the `request` fixture keep
 // their own.
 
+import { mapLimit } from "./bounded.ts";
 import {
   type Cookie,
   cookieHeader,
@@ -12,6 +13,10 @@ import {
   toCookies,
 } from "./cookies.ts";
 import { flag, list, number, text } from "./json.ts";
+
+// Responses a request context disposes of at once: a test keeps only a
+// handful unread, so all go at once.
+const RESPONSES_AT_ONCE = 64;
 
 export interface APIResponse {
   url(): string;
@@ -387,7 +392,9 @@ export function createRequestContext(
     },
     async dispose() {
       disposed = true;
-      await Promise.all([...responses].map((response) => response.dispose()));
+      await mapLimit([...responses], RESPONSES_AT_ONCE, (response) =>
+        response.dispose(),
+      );
       responses.clear();
     },
   };

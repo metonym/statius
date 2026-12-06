@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
+import { mapLimit } from "./bounded.ts";
 import {
   chromiumArgs,
   forgetChromium,
@@ -58,6 +59,10 @@ import {
 } from "./json.ts";
 import { createSequencer } from "./order.ts";
 import { createRpcChannel, type RpcChannel } from "./rpc.ts";
+
+// Protocol commands sent to a browser at once: one per context, page or
+// setting, a few dozen at most, so every one still goes at once.
+const COMMANDS_AT_ONCE = 64;
 
 type Send = (method: string, params?: JsonRecord) => Promise<JsonRecord>;
 type SessionHandler = (method: string, params: JsonRecord) => void;
@@ -244,12 +249,13 @@ export async function connectChromium(
       return taken;
     },
     async disconnect() {
-      await Promise.all(
-        [...contexts.keys()].map((browserContextId) =>
+      await mapLimit(
+        [...contexts.keys()],
+        COMMANDS_AT_ONCE,
+        (browserContextId) =>
           connection
             .browser("Target.disposeBrowserContext", { browserContextId })
             .catch(() => undefined),
-        ),
       );
       contexts.clear();
       await connection.close();

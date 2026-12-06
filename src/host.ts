@@ -3,9 +3,14 @@
 // loading a page. On Chromium the worker keeps the loaded host page for
 // its next file, so a file starts on a warm page.
 
+import { mapLimit } from "./bounded.ts";
 import { BrowserContext, type Session } from "./context.ts";
 import { DEFAULT_VIEWPORT, type NavigateOptions, type Page } from "./page.ts";
 import type { Mode, UseOptions } from "./runner.ts";
+
+// Calls made on a context's open pages at once: a test opens a few, so
+// every page, closing ones too, still gets its call at once.
+const PAGES_AT_ONCE = 64;
 
 /** What a host page exposes as `window.__host`. */
 export interface HostPage {
@@ -180,10 +185,10 @@ export function hostMode(options: HostOptions): Mode {
       p.removeAllListeners();
       // A page a test opened, a popup say, ends with it: only the host
       // page carries over to the next test, or the worker's next file.
-      await Promise.all(
-        (context?.pages() ?? [])
-          .filter((other) => other !== p)
-          .map((other) => other.close()),
+      await mapLimit(
+        (context?.pages() ?? []).filter((other) => other !== p),
+        PAGES_AT_ONCE,
+        (other) => other.close(),
       );
       // What a test set on the shared page and context ends with it.
       await p.unrouteAll();
