@@ -34,6 +34,11 @@ export type {
   ReducedMotion,
 } from "./driver.ts";
 export {
+  StatiusError,
+  type StatiusErrorCode,
+  type StatiusErrorKind,
+} from "./errors.ts";
+export {
   type Assertions,
   type CustomAssertions,
   type CustomMatchers,

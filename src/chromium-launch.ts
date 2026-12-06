@@ -19,6 +19,7 @@ import { join } from "node:path";
 
 import { installedExecutable } from "./browsers.ts";
 import { nowMs, processEnv } from "./env.ts";
+import { StatiusError } from "./errors.ts";
 
 // compat: Playwright's headless switches, so pages see what they see
 // under Playwright: no scrollbars in layout, a fine pointer that hovers,
@@ -61,7 +62,8 @@ function findChromium(): string {
   if (override) return override;
   const installed = installedExecutable("chromium");
   if (installed) return installed;
-  throw new Error(
+  throw new StatiusError(
+    "ST_BROWSER_MISSING",
     "no Chromium: run `bunx statius install chromium`, or set STATIUS_CHROMIUM_PATH",
   );
 }
@@ -146,7 +148,10 @@ export async function launchChromium(
       break;
     } catch {
       if (nowMs() > deadline)
-        throw new Error("Chrome's watchdog never started");
+        throw new StatiusError(
+          "ST_BROWSER_LAUNCH_FAILED",
+          "Chrome's watchdog never started",
+        );
       await Bun.sleep(5);
     }
   }
@@ -161,7 +166,10 @@ export async function launchChromium(
             .slice(-10)
             .join("\n")
         : "";
-      throw new Error(`Chrome never listened${log ? `:\n${log}` : ""}`);
+      throw new StatiusError(
+        "ST_BROWSER_LAUNCH_FAILED",
+        `Chrome never listened${log ? `:\n${log}` : ""}`,
+      );
     }
     await Bun.sleep(10);
   }

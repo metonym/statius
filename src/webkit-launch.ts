@@ -9,6 +9,7 @@ import { join } from "node:path";
 
 import { installedExecutable } from "./browsers.ts";
 import { nowMs, processEnv } from "./env.ts";
+import { StatiusError } from "./errors.ts";
 
 // compat: Playwright's switches for a headless browser with no
 // persistent context.
@@ -39,7 +40,8 @@ function findWebKit(): string {
   if (override) return override;
   const installed = installedExecutable("webkit");
   if (installed) return installed;
-  throw new Error(
+  throw new StatiusError(
+    "ST_BROWSER_MISSING",
     "no WebKit: run `bunx statius install webkit`, or set STATIUS_WEBKIT_PATH",
   );
 }
@@ -121,7 +123,10 @@ export function launchWebKit(onMessage: (raw: string) => void): RunningWebKit {
   if (typeof toBrowser !== "number" || typeof fromBrowser !== "number") {
     child.kill("SIGKILL");
     rmSync(profile, { recursive: true, force: true });
-    throw new Error("WebKit started without its inspector pipe");
+    throw new StatiusError(
+      "ST_BROWSER_LAUNCH_FAILED",
+      "WebKit started without its inspector pipe",
+    );
   }
   const sink = Bun.file(toBrowser).writer();
   const stderrLines: string[] = [];

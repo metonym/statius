@@ -3,6 +3,8 @@
 
 import { readFileSync } from "node:fs";
 
+import { StatiusError } from "./errors.ts";
+
 /**
  * The part of a page AxeBuilder uses: statius's `Page` has it.
  * A local type, not `Page` itself: Bun 1.4.6 panics building this
@@ -44,7 +46,8 @@ function axeSource(): string {
   try {
     path = Bun.resolveSync("axe-core/axe.min.js", process.cwd());
   } catch {
-    throw new Error(
+    throw new StatiusError(
+      "ST_AXE_MISSING",
       "AxeBuilder needs axe-core: add it to the project (bun add -d axe-core)",
     );
   }

@@ -5,6 +5,7 @@
 
 import type { Cookie } from "./driver.ts";
 import { nowMs } from "./env.ts";
+import { StatiusError } from "./errors.ts";
 import { flag, list, number, text } from "./json.ts";
 
 export type { Cookie } from "./driver.ts";
@@ -31,20 +32,33 @@ const MAX_EXPIRES_S = 253_402_300_799;
 export function toCookies(cookies: readonly SetCookie[]): Cookie[] {
   return cookies.map((c) => {
     if (!c.url && !(c.domain && c.path))
-      throw new Error("Cookie should have a url or a domain/path pair");
+      throw new StatiusError(
+        "ST_INVALID_ARGUMENT",
+        "Cookie should have a url or a domain/path pair",
+      );
     if (c.url && c.domain)
-      throw new Error("Cookie should have either url or domain");
+      throw new StatiusError(
+        "ST_INVALID_ARGUMENT",
+        "Cookie should have either url or domain",
+      );
     if (c.url && c.path)
-      throw new Error("Cookie should have either url or path");
+      throw new StatiusError(
+        "ST_INVALID_ARGUMENT",
+        "Cookie should have either url or path",
+      );
     const expires = c.expires ?? -1;
     if ((expires < 0 && expires !== -1) || expires > MAX_EXPIRES_S)
-      throw new Error(
+      throw new StatiusError(
+        "ST_INVALID_ARGUMENT",
         "Cookie should have a valid expires, only -1 or a positive number for the unix timestamp in seconds is allowed",
       );
     let { domain = "", path = "/", secure = false } = c;
     if (c.url) {
       if (c.url === "about:blank" || c.url.startsWith("data:"))
-        throw new Error(`Blank page can not have cookie "${c.name}"`);
+        throw new StatiusError(
+          "ST_INVALID_ARGUMENT",
+          `Blank page can not have cookie "${c.name}"`,
+        );
       const url = new URL(c.url);
       domain = url.hostname;
       path = url.pathname.slice(0, url.pathname.lastIndexOf("/") + 1);

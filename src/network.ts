@@ -8,6 +8,7 @@ import type {
   RequestFailedEvent,
   ResponseEvent,
 } from "./driver.ts";
+import { StatiusError } from "./errors.ts";
 
 export interface Request {
   url(): string;
@@ -102,7 +103,10 @@ function createRequest(event: RequestEvent, from: Request | null): Tracked {
         const parsed: unknown = JSON.parse(text);
         return parsed;
       } catch {
-        throw new Error(`POST data is not a valid JSON object: ${text}`);
+        throw new StatiusError(
+          "ST_NOT_JSON",
+          `POST data is not a valid JSON object: ${text}`,
+        );
       }
     },
     resourceType: () => event.resourceType,

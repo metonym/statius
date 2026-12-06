@@ -3,6 +3,7 @@
 // the browser runs input events in the order they were sent.
 
 import type { MouseButton, PageDriver } from "./driver.ts";
+import { StatiusError } from "./errors.ts";
 import {
   findKey,
   type KeyDefinition,
@@ -56,7 +57,8 @@ function resolveKey(name: string): KeyDefinition {
   const key = findKey(
     name === "ControlOrMeta" ? (IS_MAC ? "Meta" : "Control") : name,
   );
-  if (!key) throw new Error(`Unknown key: "${name}"`);
+  if (!key)
+    throw new StatiusError("ST_INVALID_ARGUMENT", `Unknown key: "${name}"`);
   return key;
 }
 

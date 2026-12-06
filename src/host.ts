@@ -5,6 +5,7 @@
 
 import { mapLimit } from "./bounded.ts";
 import { BrowserContext, type Session } from "./context.ts";
+import { StatiusError } from "./errors.ts";
 import { DEFAULT_VIEWPORT, type NavigateOptions, type Page } from "./page.ts";
 import type { Mode, UseOptions } from "./runner.ts";
 
@@ -148,7 +149,8 @@ export function hostMode(options: HostOptions): Mode {
       // compat: the file's tests share one context, kept warm across
       // files, so there's no fresh context for a state to load into.
       if (use.storageState !== undefined)
-        throw new Error(
+        throw new StatiusError(
+          "ST_INVALID_ARGUMENT",
           "hostMode: storageState needs a fresh context per test; use freshMode, or add the cookies with context.addCookies",
         );
       // compat: these leave state in the shared context that a test
@@ -159,11 +161,16 @@ export function hostMode(options: HostOptions): Mode {
         ["bypassCSP", "httpCredentials", "ignoreHTTPSErrors"] as const
       ).find((name) => use[name] !== undefined && use[name] !== false);
       if (unshared)
-        throw new Error(
+        throw new StatiusError(
+          "ST_INVALID_ARGUMENT",
           `hostMode: ${unshared} needs a fresh context per test, since the file's tests share one; use freshMode`,
         );
       page ??= await open(use, session);
-      if (!context) throw new Error("hostMode: the file's context closed");
+      if (!context)
+        throw new StatiusError(
+          "ST_CLOSED",
+          "hostMode: the file's context closed",
+        );
       const viewport = use.viewport ?? DEFAULT_VIEWPORT;
       const current = page.viewportSize();
       if (

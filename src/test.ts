@@ -30,6 +30,11 @@ export type {
   ContextOptions as BrowserContextOptions,
 } from "./context.ts";
 export {
+  StatiusError,
+  type StatiusErrorCode,
+  type StatiusErrorKind,
+} from "./errors.ts";
+export {
   type Expect,
   expect,
   type ExpectMatcherState,

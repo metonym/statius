@@ -12,6 +12,7 @@ import {
   type SetCookie,
   toCookies,
 } from "./cookies.ts";
+import { StatiusError } from "./errors.ts";
 import { flag, list, number, text } from "./json.ts";
 
 // Responses a request context disposes of at once: a test keeps only a
@@ -195,7 +196,8 @@ function encodeBody(
   const { data, form, multipart } = options;
   const given = [data, form, multipart].filter((v) => v !== undefined);
   if (given.length > 1)
-    throw new Error(
+    throw new StatiusError(
+      "ST_INVALID_ARGUMENT",
       "Only one of 'data', 'form' or 'multipart' can be specified",
     );
   if (form !== undefined) {
@@ -299,7 +301,8 @@ export function createRequestContext(
     target: string,
     options: RequestOptions,
   ): Promise<APIResponse> {
-    if (disposed) throw new Error("Request context disposed.");
+    if (disposed)
+      throw new StatiusError("ST_CLOSED", "Request context disposed.");
     let url = new URL(target, backend.baseURL() || undefined);
     for (const [name, value] of searchFrom(options.params))
       url.searchParams.append(name, value);
@@ -331,9 +334,13 @@ export function createRequestContext(
         });
       } catch (error) {
         if (signal?.aborted)
-          throw new Error(`Request timed out after ${timeout}ms`, {
-            cause: error,
-          });
+          throw new StatiusError(
+            "ST_TIMEOUT",
+            `Request timed out after ${timeout}ms`,
+            {
+              cause: error,
+            },
+          );
         throw error;
       }
       const set = parseSetCookies(response.headers.getSetCookie(), url.href);
@@ -355,7 +362,10 @@ export function createRequestContext(
         location &&
         options.maxRedirects !== 0
       )
-        throw new Error("Max redirect count exceeded");
+        throw new StatiusError(
+          "ST_REQUEST_FAILED",
+          "Max redirect count exceeded",
+        );
       const bytes = new Uint8Array(await response.arrayBuffer());
       const failOn = options.failOnStatusCode ?? backend.failOnStatusCode;
       if (
@@ -364,7 +374,8 @@ export function createRequestContext(
       ) {
         let text = new TextDecoder().decode(bytes);
         if (text.length > 1000) text = `${text.slice(0, 997)}...`;
-        throw new Error(
+        throw new StatiusError(
+          "ST_REQUEST_FAILED",
           `${response.status} ${response.statusText}${text ? `\nResponse text:\n${text}` : ""}`,
         );
       }

@@ -17,6 +17,7 @@ import {
   type BrowserName,
   browsersDirectory,
 } from "./browsers.ts";
+import { StatiusError } from "./errors.ts";
 
 const MARKER = "INSTALLATION_COMPLETE";
 
@@ -41,11 +42,17 @@ export async function installBrowser(
   const archive = join(tmpdir(), `statius-${build.folder}-${process.pid}.zip`);
   const response = await fetch(build.url);
   if (!response.ok)
-    throw new Error(`download ${build.url}: HTTP ${response.status}`);
+    throw new StatiusError(
+      "ST_INSTALL_FAILED",
+      `download ${build.url}: HTTP ${response.status}`,
+    );
   const expected = Number(response.headers.get("content-length") ?? 0);
   const bytes = await Bun.write(archive, response);
   if (expected && bytes !== expected)
-    throw new Error(`download ${build.url}: ${bytes} of ${expected} bytes`);
+    throw new StatiusError(
+      "ST_INSTALL_FAILED",
+      `download ${build.url}: ${bytes} of ${expected} bytes`,
+    );
 
   // Unpack beside the target, then rename it into place, so a target
   // folder is either complete or absent.
@@ -58,7 +65,10 @@ export async function installBrowser(
   rmSync(archive, { force: true });
   if (unzip.exitCode !== 0) {
     rmSync(staging, { recursive: true, force: true });
-    throw new Error(`unzip ${build.url}: ${unzip.stderr.toString().trim()}`);
+    throw new StatiusError(
+      "ST_INSTALL_FAILED",
+      `unzip ${build.url}: ${unzip.stderr.toString().trim()}`,
+    );
   }
   writeFileSync(join(staging, MARKER), "");
   rmSync(target, { recursive: true, force: true });

@@ -25,6 +25,7 @@ import type {
   PopupEvent,
   RouteDecision,
 } from "./driver.ts";
+import { StatiusError } from "./errors.ts";
 import { isRecord } from "./json.ts";
 import type * as PageEngineModule from "./page-engine.ts";
 import {
@@ -121,15 +122,20 @@ function toGeolocation(
   if (!options) return null;
   const { latitude, longitude, accuracy = 0 } = options;
   if (!(longitude >= -180 && longitude <= 180))
-    throw new Error(
+    throw new StatiusError(
+      "ST_INVALID_ARGUMENT",
       "geolocation.longitude: precondition -180 <= LONGITUDE <= 180 failed.",
     );
   if (!(latitude >= -90 && latitude <= 90))
-    throw new Error(
+    throw new StatiusError(
+      "ST_INVALID_ARGUMENT",
       "geolocation.latitude: precondition -90 <= LATITUDE <= 90 failed.",
     );
   if (!(accuracy >= 0))
-    throw new Error("geolocation.accuracy: precondition 0 <= ACCURACY failed.");
+    throw new StatiusError(
+      "ST_INVALID_ARGUMENT",
+      "geolocation.accuracy: precondition 0 <= ACCURACY failed.",
+    );
   return { latitude, longitude, accuracy };
 }
 
@@ -559,9 +565,13 @@ export class BrowserContext implements PageContext {
    */
   async exposeBinding(name: string, callback: BindingCallback): Promise<void> {
     if (this.bindings.has(name))
-      throw new Error(`Function "${name}" has been already registered`);
+      throw new StatiusError(
+        "ST_ALREADY_REGISTERED",
+        `Function "${name}" has been already registered`,
+      );
     if (this.openPages.some((page) => page.hasBinding(name)))
-      throw new Error(
+      throw new StatiusError(
+        "ST_ALREADY_REGISTERED",
         `Function "${name}" has been already registered in one of the pages`,
       );
     this.bindings.set(name, callback);

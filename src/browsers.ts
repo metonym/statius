@@ -11,6 +11,7 @@ import {
   hostPlatform,
   processEnv,
 } from "./env.ts";
+import { StatiusError } from "./errors.ts";
 
 export type BrowserName = "chromium" | "webkit";
 
@@ -104,7 +105,10 @@ function webkitBuild(platform: HostPlatform): BrowserBuild {
 export function browserBuild(name: BrowserName): BrowserBuild {
   const platform = hostPlatform();
   if (!platform)
-    throw new Error(`statius runs on macOS and Linux, not ${process.platform}`);
+    throw new StatiusError(
+      "ST_UNSUPPORTED_PLATFORM",
+      `statius runs on macOS and Linux, not ${process.platform}`,
+    );
   return name === "chromium" ? chromiumBuild(platform) : webkitBuild(platform);
 }
 

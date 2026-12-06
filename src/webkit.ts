@@ -29,6 +29,7 @@ import type {
   WaitUntil,
 } from "./driver.ts";
 import { nowMs, processEnv } from "./env.ts";
+import { inPageError, StatiusError } from "./errors.ts";
 import {
   flag,
   isRecord,
@@ -160,13 +161,17 @@ async function connect(): Promise<Connection> {
     await Promise.race([
       browser("Playwright.enable"),
       running.exited.then((reason) => {
-        throw new Error(`WebKit never started: ${reason}`);
+        throw new StatiusError(
+          "ST_BROWSER_LAUNCH_FAILED",
+          `WebKit never started: ${reason}`,
+        );
       }),
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           const tail = running.stderr();
           reject(
-            new Error(
+            new StatiusError(
+              "ST_BROWSER_LAUNCH_FAILED",
               `WebKit didn't answer in ${LAUNCH_TIMEOUT_MS / 1000} s${tail ? `:\n${tail}` : ""}`,
             ),
           );
@@ -175,7 +180,13 @@ async function connect(): Promise<Connection> {
     ]);
   } catch (error) {
     await running.close();
-    throw error;
+    // The protocol fails with the exit's reason when WebKit exits first.
+    if (error instanceof StatiusError) throw error;
+    throw new StatiusError(
+      "ST_BROWSER_LAUNCH_FAILED",
+      error instanceof Error ? error.message : String(error),
+      { cause: error },
+    );
   } finally {
     clearTimeout(timer);
   }
@@ -328,7 +339,11 @@ function createContext(
       const granted = new Set(permissions.get(origin));
       for (const name of names) {
         const permission = PERMISSION_BY_NAME.get(name);
-        if (!permission) throw new Error(`Unknown permission: ${name}`);
+        if (!permission)
+          throw new StatiusError(
+            "ST_INVALID_ARGUMENT",
+            `Unknown permission: ${name}`,
+          );
         granted.add(permission);
       }
       const all = [...granted];
@@ -619,8 +634,9 @@ async function createPage(
   }
 
   function currentSession(): TargetSession {
-    if (closed) throw new Error(PAGE_CLOSED);
-    if (!current) throw new Error("the page has no target");
+    if (closed) throw new StatiusError("ST_CLOSED", PAGE_CLOSED);
+    if (!current)
+      throw new StatiusError("ST_INTERNAL", "the page has no target");
     return current;
   }
 
@@ -1188,7 +1204,7 @@ async function createPage(
     if (frameId === session.mainFrameId) return call(functionSource, args);
     for (let attempt = 0; ; attempt += 1) {
       const frame = session.frames.get(frameId);
-      if (!frame) throw new Error(FRAME_DETACHED);
+      if (!frame) throw new StatiusError("ST_FRAME_DETACHED", FRAME_DETACHED);
       const gone = frame.gone.promise;
       let reply: JsonRecord;
       try {
@@ -1308,7 +1324,8 @@ async function createPage(
       headers: texts(response, "headers"),
       body: async () => {
         if (!hasBody)
-          throw new Error(
+          throw new StatiusError(
+            "ST_NO_BODY",
             "Response body is unavailable for redirect responses",
           );
         const reply = await session.send("Network.getResponseBody", {
@@ -1427,7 +1444,8 @@ async function createPage(
       awaitPromise: true,
     });
     if (reply.wasThrown === true)
-      throw new Error(
+      throw new StatiusError(
+        "ST_PAGE_ERROR",
         text(record(reply, "result"), "description") ?? "setFiles failed",
       );
   }
@@ -1494,7 +1512,7 @@ async function createPage(
     const result = record(reply, "result");
     if (reply.wasThrown === true) {
       const message = text(result, "description") ?? "the page threw";
-      throw new Error(message.replace(LEADING_ERROR_NAME, ""));
+      throw inPageError(message.replace(LEADING_ERROR_NAME, ""));
     }
     return result.value;
   }
@@ -1537,7 +1555,8 @@ async function createPage(
           loaderId,
         );
       } catch (error) {
-        throw new Error(
+        throw new StatiusError(
+          "ST_NAVIGATION_FAILED",
           `navigate to ${url}: ${error instanceof Error ? error.message : String(error)}`,
           { cause: error },
         );
@@ -1637,7 +1656,10 @@ async function createPage(
       await updateAll((session) =>
         session.send("Page.setTimeZone", { timeZone: timezoneId }),
       ).catch(() => {
-        throw new Error(`Invalid timezone ID: ${timezoneId}`);
+        throw new StatiusError(
+          "ST_INVALID_ARGUMENT",
+          `Invalid timezone ID: ${timezoneId}`,
+        );
       });
     },
     async setScriptsEnabled(enabled) {

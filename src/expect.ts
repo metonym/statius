@@ -12,6 +12,7 @@ import {
 } from "bun:test";
 
 import { nowMs } from "./env.ts";
+import { inPageError, StatiusError } from "./errors.ts";
 import { isRecord, text } from "./json.ts";
 import { Locator, Page } from "./page.ts";
 import { errorText, poll } from "./poll.ts";
@@ -343,7 +344,10 @@ function runCustom(
     ? Reflect.get(chain, key)
     : undefined;
   if (typeof matcher !== "function")
-    throw new Error(`expect has no matcher ${key}`);
+    throw new StatiusError(
+      "ST_INVALID_ARGUMENT",
+      `expect has no matcher ${key}`,
+    );
   const call = timeoutArg(mode.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   try {
     const result: unknown = Reflect.apply(matcher, chain, [...args, call]);
@@ -421,7 +425,7 @@ async function runLocatorMatcher(
           target.pageRef.inPageWaitMs(deadline - nowMs()),
         );
         const error = text(reply, "error");
-        if (error !== undefined) throw new Error(error);
+        if (error !== undefined) throw inPageError(error);
         last = { actual: isRecord(reply) ? reply.actual : undefined };
         return isRecord(reply) && reply.pass !== isNot;
       },
@@ -729,7 +733,10 @@ function pollAssertions<T, M>(
                 ? Reflect.get(chosen, name)
                 : undefined;
             if (typeof matcher !== "function")
-              throw new Error(`expect.poll has no matcher ${String(key)}`);
+              throw new StatiusError(
+                "ST_INVALID_ARGUMENT",
+                `expect.poll has no matcher ${String(key)}`,
+              );
             // A custom matcher may be async.
             await Reflect.apply(
               matcher,

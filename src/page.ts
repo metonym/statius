@@ -33,6 +33,7 @@ import type {
   WaitUntil,
 } from "./driver.ts";
 import { nowMs, processEnv } from "./env.ts";
+import { inPageError, StatiusError } from "./errors.ts";
 import { createInput, type Keyboard, type Mouse } from "./input.ts";
 import { isRecord, number, text } from "./json.ts";
 import {
@@ -107,7 +108,8 @@ function timingProfile(timing: Timing | null): TimingProfile {
   if (timing === "no-transitions") return { kind: "no-transitions" };
   if (typeof timing === "object" && typeof timing.instant === "string")
     return { kind: "instant", signature: timing.instant };
-  throw new Error(
+  throw new StatiusError(
+    "ST_INVALID_ARGUMENT",
     `timing: ${JSON.stringify(timing)} isn't "no-transitions" or { instant: "<signature>" }`,
   );
 }
@@ -1125,9 +1127,13 @@ export class Page {
    */
   async exposeBinding(name: string, callback: BindingCallback): Promise<void> {
     if (this.ownBindings.has(name))
-      throw new Error(`Function "${name}" has been already registered`);
+      throw new StatiusError(
+        "ST_ALREADY_REGISTERED",
+        `Function "${name}" has been already registered`,
+      );
     if (this.owner.binding(name))
-      throw new Error(
+      throw new StatiusError(
+        "ST_ALREADY_REGISTERED",
         `Function "${name}" has been already registered in the browser context`,
       );
     this.ownBindings.set(name, callback);
@@ -1185,7 +1191,11 @@ export class Page {
       this.ownBindings.get(call.name) ?? this.owner.binding(call.name);
     let reply: Record<string, unknown>;
     try {
-      if (!callback) throw new Error(`Function "${call.name}" is not exposed`);
+      if (!callback)
+        throw new StatiusError(
+          "ST_INTERNAL",
+          `Function "${call.name}" is not exposed`,
+        );
       const value: unknown = await callback(
         { page: this, context: this.contextRef() },
         ...fromPage<never[]>(call.args),
@@ -1883,7 +1893,8 @@ export class Locator {
         const count = number(reply, "n") ?? 0;
         const visible = isRecord(reply) && reply.visible === true;
         if (count > 1 && state !== "detached")
-          throw new Error(
+          throw new StatiusError(
+            "ST_STRICT_MODE_VIOLATION",
             `strict mode violation: ${this.description} resolved to ${count} elements`,
           );
         if (state === "attached") return count === 1;
@@ -1930,8 +1941,9 @@ export class Locator {
           x === undefined ||
           y === undefined
         )
-          throw new Error(
+          throw inPageError(
             text(reply, "reason") ?? text(reply, "error") ?? "not actionable",
+            "ST_NOT_ACTIONABLE",
           );
         point = { x, y };
         return true;
@@ -1939,7 +1951,11 @@ export class Locator {
       timeoutMs,
       `waiting for ${this.description} to be actionable`,
     );
-    if (!point) throw new Error(`${this.description}: no action point`);
+    if (!point)
+      throw new StatiusError(
+        "ST_NOT_ACTIONABLE",
+        `${this.description}: no action point`,
+      );
     const offset = await this.frameRef.offset();
     return { x: point.x + offset.x, y: point.y + offset.y };
   }
@@ -1976,7 +1992,8 @@ export class Locator {
    */
   async dragTo(target: Locator, options: DragOptions = {}): Promise<void> {
     if (target.pageRef !== this.pageRef)
-      throw new Error(
+      throw new StatiusError(
+        "ST_INVALID_ARGUMENT",
         `${this.description}.dragTo: the target is on another page`,
       );
     const mouse = this.pageRef.mouse;
@@ -2059,7 +2076,8 @@ export class Locator {
     if ((await this.isChecked()) === checked) return;
     await this.click(options);
     if ((await this.isChecked()) !== checked)
-      throw new Error(
+      throw new StatiusError(
+        "ST_NOT_ACTIONABLE",
         `${this.description}: clicking did not change its checked state`,
       );
   }
@@ -2100,7 +2118,11 @@ export class Locator {
   async screenshot(options: { readonly path?: string } = {}): Promise<Buffer> {
     await this.scrollIntoViewIfNeeded();
     const box = await this.boundingBox();
-    if (!box) throw new Error(`${this.description} is not visible`);
+    if (!box)
+      throw new StatiusError(
+        "ST_NOT_ACTIONABLE",
+        `${this.description} is not visible`,
+      );
     return this.pageRef.screenshot({ ...options, clip: box });
   }
   async highlight(): Promise<void> {}
@@ -2286,13 +2308,20 @@ export class Frame {
   async offset(): Promise<{ readonly x: number; readonly y: number }> {
     if (this.id === null) return { x: 0, y: 0 };
     const parent = this.parentFrame();
-    if (!parent) throw new Error("the frame has been detached");
+    if (!parent)
+      throw new StatiusError(
+        "ST_FRAME_DETACHED",
+        "the frame has been detached",
+      );
     const index = await this.call(FRAME_INDEX, []);
     const box = await parent.call(FRAME_BOX, [index]);
     const x = number(box, "x");
     const y = number(box, "y");
     if (x === undefined || y === undefined)
-      throw new Error("the frame's iframe is not in its parent");
+      throw new StatiusError(
+        "ST_FRAME_DETACHED",
+        "the frame's iframe is not in its parent",
+      );
     const above = await parent.offset();
     return { x: above.x + x, y: above.y + y };
   }

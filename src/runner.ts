@@ -25,6 +25,7 @@ import {
 } from "./context.ts";
 import type { Viewport } from "./driver.ts";
 import { processEnv } from "./env.ts";
+import { StatiusError } from "./errors.ts";
 import {
   DEFAULT_VIEWPORT,
   type Motion,
@@ -669,7 +670,11 @@ export function createTest(mode: Mode): TestType<Fixtures> {
         : typeof detailsOrBody === "function"
           ? detailsOrBody
           : maybeBody;
-    if (!body) throw new Error("test.describe needs a body");
+    if (!body)
+      throw new StatiusError(
+        "ST_INVALID_ARGUMENT",
+        "test.describe needs a body",
+      );
     const title = typeof titleOrBody === "string" ? titleOrBody : "";
     const parent = state.current;
     const details =

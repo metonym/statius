@@ -2,6 +2,8 @@
 // boundary where a browser's JSON becomes typed values (testing.md,
 // Parse at the boundary).
 
+import { StatiusError } from "./errors.ts";
+
 export type JsonRecord = Readonly<Record<string, unknown>>;
 
 export function isRecord(value: unknown): value is JsonRecord {
@@ -35,7 +37,8 @@ export function list(value: unknown, key: string): readonly unknown[] {
 
 export function requireText(value: unknown, key: string, from: string): string {
   const field = text(value, key);
-  if (field === undefined) throw new Error(`${from}: no ${key} in the reply`);
+  if (field === undefined)
+    throw new StatiusError("ST_INTERNAL", `${from}: no ${key} in the reply`);
   return field;
 }
 

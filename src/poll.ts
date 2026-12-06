@@ -1,4 +1,5 @@
 import { nowMs } from "./env.ts";
+import { StatiusError } from "./errors.ts";
 
 const BACKOFF_MS: readonly number[] = [0, 20, 50, 100, 100, 250];
 
@@ -24,7 +25,8 @@ export async function poll(
       lastError = error;
     }
     if (nowMs() >= deadline)
-      throw new Error(
+      throw new StatiusError(
+        "ST_TIMEOUT",
         `${what}: timed out after ${timeoutMs}ms${lastError === undefined ? "" : `\n${errorText(lastError)}`}`,
       );
     await Bun.sleep(BACKOFF_MS[Math.min(i, BACKOFF_MS.length - 1)] ?? 250);

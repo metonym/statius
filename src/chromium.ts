@@ -46,6 +46,7 @@ import type {
   WaitUntil,
 } from "./driver.ts";
 import { nowMs, processEnv } from "./env.ts";
+import { inPageError, StatiusError } from "./errors.ts";
 import {
   flag,
   isRecord,
@@ -1018,7 +1019,8 @@ async function openPage(
       headers: texts(response, "headers"),
       body: async () => {
         if (!hasBody)
-          throw new Error(
+          throw new StatiusError(
+            "ST_NO_BODY",
             "Response body is unavailable for redirect responses",
           );
         const reply = await direct("Network.getResponseBody", { requestId });
@@ -1228,7 +1230,7 @@ async function openPage(
     if (frameId === mainFrameId) return call(functionSource, args);
     for (let attempt = 0; ; attempt += 1) {
       const frame = frames.get(frameId);
-      if (!frame) throw new Error(FRAME_DETACHED);
+      if (!frame) throw new StatiusError("ST_FRAME_DETACHED", FRAME_DETACHED);
       const executionContextId = await frameContext(frameId);
       try {
         const reply = await sequence(
@@ -1260,7 +1262,7 @@ async function openPage(
         text(record(details, "exception"), "description") ??
         text(details, "text") ??
         "the page threw";
-      throw new Error(message.replace(LEADING_ERROR_NAME, ""));
+      throw inPageError(message.replace(LEADING_ERROR_NAME, ""));
     }
     return record(reply, "result").value;
   }
@@ -1288,7 +1290,11 @@ async function openPage(
       );
       const reply = await send("Page.navigate", { url });
       const errorText = text(reply, "errorText");
-      if (errorText) throw new Error(`navigate to ${url}: ${errorText}`);
+      if (errorText)
+        throw new StatiusError(
+          "ST_NAVIGATION_FAILED",
+          `navigate to ${url}: ${errorText}`,
+        );
       currentUrl = url;
       // A same-document navigation (a hash change) loads nothing.
       if (waitUntil === "commit" || text(reply, "loaderId") === undefined)

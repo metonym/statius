@@ -2,6 +2,7 @@
 // continuing it, aborting it, or fulfilling it with a response.
 
 import type { RouteDecision, RouteRequest } from "./driver.ts";
+import { StatiusError } from "./errors.ts";
 
 export interface FetchedResponse {
   status(): number;
@@ -185,7 +186,8 @@ export function checkHeaders(
   const checked: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers)) {
     if (typeof value !== "string")
-      throw new Error(
+      throw new StatiusError(
+        "ST_INVALID_ARGUMENT",
         `Expected value of header "${name}" to be String, but "${typeof value}" is found.`,
       );
     checked[name] = value;
