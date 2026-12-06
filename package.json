@@ -52,5 +52,9 @@
   },
   "engines": {
     "bun": ">=1.4.6"
-  }
+  },
+  "sideEffects": [
+    "./src/preload.ts",
+    "./src/test.ts"
+  ]
 }
