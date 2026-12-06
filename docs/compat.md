@@ -154,6 +154,7 @@ Where bun test or the browsers work differently, it does what follows.
 
 There is no `playwright.config.ts`.
 `defineConfig` returns its argument so an old config still loads,
+typed as Playwright types it, so a misspelled key fails to compile,
 but statius reads its settings from `statius test`'s flags:
 `--base-url` for `use.baseURL`, `--serve` for `webServer`,
 `--workers` for `workers`, and bun test's own `--retry` and `--shard`.

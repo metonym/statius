@@ -11,6 +11,11 @@ export {
   installedExecutable,
   WEBKIT_REVISION,
 } from "./browsers.ts";
+export type {
+  PlaywrightProject,
+  PlaywrightTestConfig,
+  WebServerConfig,
+} from "./config.ts";
 export {
   type Browser,
   BrowserContext,

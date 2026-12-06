@@ -3,6 +3,7 @@
 // preload points the package name here, so test files run unchanged.
 
 import type { BrowserName } from "./browsers.ts";
+import type { PlaywrightTestConfig } from "./config.ts";
 import {
   type Browser,
   type ContextOptions,
@@ -17,6 +18,11 @@ import {
   type TestType,
 } from "./runner.ts";
 
+export type {
+  PlaywrightProject,
+  PlaywrightTestConfig,
+  WebServerConfig,
+} from "./config.ts";
 export type {
   Browser,
   BrowserContext,
@@ -65,8 +71,13 @@ export const devices: Readonly<Record<string, ContextOptions>> = {
   "Desktop Firefox": { viewport: { width: 1280, height: 720 } },
 };
 
-/** A Playwright config, returned as is; statius reads its flags instead. */
-export function defineConfig<T>(config: T): T {
+/**
+ * A Playwright config, returned as is, typed as Playwright types it;
+ * statius reads its flags instead.
+ */
+export function defineConfig(
+  config: PlaywrightTestConfig,
+): PlaywrightTestConfig {
   return config;
 }
 
