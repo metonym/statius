@@ -350,7 +350,7 @@ function describeMatch(match: string | RegExp): string {
   return typeof match === "string" ? `'${match}'` : String(match);
 }
 
-function toFilePayloads(files: FileInput): FilePayload[] {
+function readFilePayloads(files: FileInput): FilePayload[] {
   const list: readonly (string | FilePayloadInput)[] =
     typeof files === "string" ? [files] : "buffer" in files ? [files] : files;
   return list.map((file) =>
@@ -510,7 +510,7 @@ export class Page {
       this.emit("filechooser", {
         isMultiple: () => event.multiple,
         page: () => this,
-        setFiles: (files) => event.setFiles(toFilePayloads(files)),
+        setFiles: (files) => event.setFiles(readFilePayloads(files)),
       }),
     );
     driver.on("dialog", (event: DialogEvent) => {
@@ -2092,7 +2092,10 @@ export class Locator {
   async setInputFiles(files: FileInput): Promise<void> {
     // As Playwright does: build the files in the page, assign them through
     // a DataTransfer, then fire input and change.
-    await this.withElement(SET_INPUT_FILES, toFileWire(toFilePayloads(files)));
+    await this.withElement(
+      SET_INPUT_FILES,
+      toFileWire(readFilePayloads(files)),
+    );
   }
   async screenshot(options: { readonly path?: string } = {}): Promise<Buffer> {
     await this.scrollIntoViewIfNeeded();
