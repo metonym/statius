@@ -78,7 +78,7 @@ export function webkitOs(platform: HostPlatform): string {
 
 // The Linux WebKit build for an /etc/os-release: Debian 12 or 13,
 // Ubuntu 22.04 or 26.04, else Ubuntu 24.04's. Each needs an apt list in
-// linux-deps.ts, which tests/linux-deps.test.ts checks.
+// linux-deps.ts, which a test checks.
 export function linuxWebkitOs(osRelease: string): string {
   const id = /^ID=(\w+)/m.exec(osRelease)?.[1];
   const version = /^VERSION_ID="?([\d.]+)/m.exec(osRelease)?.[1];
