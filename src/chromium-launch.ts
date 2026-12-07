@@ -21,6 +21,42 @@ import { installedExecutable } from "./browsers.ts";
 import { nowMs, processEnv } from "./env.ts";
 import { StatiusError } from "./errors.ts";
 
+// Deterministic freeze: when `STATIUS_FREEZE=1`, append
+// the frozen set so parity lens readbacks repeat. The
+// set pins GL on SwiftShader, autoplay, sRGB color,
+// font rendering, and the compositor. `STATIUS_CHROME_
+// EXTRA_ARGS` adds the same flags from parity without
+// a rebuild, split on whitespace, no quotes needed.
+const FREEZE_CHROME_ARGS: readonly string[] = [
+  "--use-angle=swiftshader",
+  "--enable-unsafe-swiftshader",
+  "--use-gl=angle",
+  "--ignore-gpu-blocklist",
+  "--enable-features=AllowSwiftShaderFallback",
+  "--autoplay-policy=no-user-gesture-required",
+  "--force-color-profile=srgb",
+  "--force-device-scale-factor=1",
+  "--font-render-hinting=none",
+  "--disable-font-subpixel-positioning",
+  "--disable-lcd-text",
+  "--run-all-compositor-stages-before-draw",
+  "--disable-threaded-animation",
+  "--disable-threaded-scrolling",
+];
+
+function freezeEnabled(): boolean {
+  return processEnv().STATIUS_FREEZE === "1";
+}
+
+function extraArgs(): readonly string[] {
+  const raw = processEnv().STATIUS_CHROME_EXTRA_ARGS ?? "";
+  if (raw.trim() === "") return [];
+  return raw
+    .trim()
+    .split(/\s+/)
+    .filter((arg) => arg.length > 0);
+}
+
 // compat: Playwright's headless switches, so pages see what they see
 // under Playwright: no scrollbars in layout, a fine pointer that hovers,
 // and sRGB colors.
@@ -105,7 +141,18 @@ function findRunning(key: string): RunningChromium | null {
 }
 
 export function chromiumArgs(ignoreDefaultArgs: readonly string[]): string[] {
-  return CHROME_ARGS.filter((arg) => !ignoreDefaultArgs.includes(arg));
+  const base = CHROME_ARGS.filter((arg) => !ignoreDefaultArgs.includes(arg));
+  const extra = [
+    ...(freezeEnabled() ? FREEZE_CHROME_ARGS : []),
+    ...extraArgs(),
+  ];
+  const out = [...base];
+  for (const arg of extra) {
+    if (out.includes(arg)) continue;
+    if (ignoreDefaultArgs.includes(arg)) continue;
+    out.push(arg);
+  }
+  return out;
 }
 
 // `bun test` kills the processes a file leaves running, so Chrome starts
