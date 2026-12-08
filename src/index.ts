@@ -12,8 +12,10 @@ export {
   WEBKIT_REVISION,
 } from "./browsers.ts";
 export {
+  type BrowserMemory,
   type BudgetTableEntry,
   checkMemBudget,
+  checkRunMemBudget,
   dirSizeMb,
   formatBudgetTable,
   freeDiskMb,
@@ -22,6 +24,7 @@ export {
   MEM_BUDGET_ENV,
   type MemBudgetReport,
   parseMemMb,
+  type RunMemReport,
 } from "./budget.ts";
 export { FREEZE_CHROME_ARGS } from "./chromium-launch.ts";
 export type {
@@ -36,6 +39,7 @@ export {
   type ContextOptions,
   createSession,
   type GeolocationOptions,
+  measureBrowserMb,
   type Session,
 } from "./context.ts";
 export type { Cookie, SetCookie } from "./cookies.ts";

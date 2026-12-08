@@ -381,6 +381,11 @@ export interface BrowserDriver {
    * cookies and permissions cleared; null when there's none.
    */
   takeKept?(url?: string): Promise<KeptPage | null>;
+  /**
+   * The browser's process ids, whose trees `--mem-mb` measures;
+   * rejects with why when the driver can't name them.
+   */
+  processIds(): Promise<readonly number[]>;
   /** Disconnects; the browser may outlive it for the worker's next file. */
   disconnect(): Promise<void>;
 }

@@ -25,6 +25,8 @@ const EXIT_GRACE_MS = 2_000;
 const STDERR_LINES = 10;
 
 interface RunningWebKit {
+  /** The launcher's pid; the browser runs as its child. */
+  readonly pid: number;
   /** Writes one message to the browser. */
   write(message: string): void;
   /** The last lines WebKit wrote to stderr, for an error message. */
@@ -148,6 +150,7 @@ export function launchWebKit(onMessage: (raw: string) => void): RunningWebKit {
   }
 
   return {
+    pid: child.pid,
     write(message) {
       void sink.write(`${message}\0`);
       void sink.flush();

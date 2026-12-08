@@ -249,6 +249,15 @@ export async function connectChromium(
       const taken: KeptPage = { context, page };
       return taken;
     },
+    // Every process Chrome names: the browser, its renderers, GPU and
+    // utilities. A daemon's browser names other runs' pages too.
+    async processIds() {
+      const reply = await connection.browser("SystemInfo.getProcessInfo");
+      return list(reply, "processInfo").flatMap((info) => {
+        const id = number(info, "id");
+        return id === undefined ? [] : [id];
+      });
+    },
     async disconnect() {
       await mapLimit(
         [...contexts.keys()],

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import type { BindingCallback } from "./binding.ts";
 import { mapLimit } from "./bounded.ts";
 import type { BrowserName } from "./browsers.ts";
+import { type BrowserMemory, measureProcessTreeMb } from "./budget.ts";
 import { connectChromium } from "./chromium.ts";
 import {
   type Cookie,
@@ -153,6 +154,11 @@ export interface Session {
   readonly engineSource: Promise<string>;
   /** The browser for `ignoreDefaultArgs`, connected once per session. */
   driver(ignoreDefaultArgs: readonly string[]): Promise<BrowserDriver>;
+  /**
+   * The summed RSS of every browser the session connected, measured
+   * now; null with the reason when there's none or one can't be.
+   */
+  browserMemory(): Promise<BrowserMemory>;
   /** Disconnects every browser the session used. */
   end(): Promise<void>;
 }
@@ -208,6 +214,24 @@ export function createSession(
       }
       return driver;
     },
+    async browserMemory() {
+      const open = [...drivers.values()];
+      if (open.length === 0)
+        return { mb: null, reason: "no browser connected" };
+      const pids: number[] = [];
+      const reasons: string[] = [];
+      await mapLimit(open, PAGES_AT_ONCE, async (driver) => {
+        try {
+          pids.push(...(await (await driver).processIds()));
+        } catch (error) {
+          reasons.push(error instanceof Error ? error.message : String(error));
+        }
+      });
+      // A partial sum would read as the whole, so one unnamed browser
+      // leaves the number out.
+      if (reasons.length > 0) return { mb: null, reason: reasons.join("; ") };
+      return measureProcessTreeMb(pids);
+    },
     async end() {
       const open = [...drivers.values()];
       drivers.clear();
@@ -216,6 +240,23 @@ export function createSession(
       );
     },
   };
+}
+
+// Each context's session, for `measureBrowserMb`, which isn't a method
+// so the class keeps Playwright's surface.
+const contextSessions = new WeakMap<object, Session>();
+
+/**
+ * The RSS of the browser `page` runs in, its process tree summed and
+ * measured now, with any other browser its file connected. Null with
+ * the reason for a page statius didn't make, or a browser it
+ * can't measure.
+ */
+export async function measureBrowserMb(page: object): Promise<BrowserMemory> {
+  const session =
+    page instanceof Page ? contextSessions.get(page.context()) : undefined;
+  if (session === undefined) return { mb: null, reason: "not a statius page" };
+  return session.browserMemory();
 }
 
 /**
@@ -245,6 +286,7 @@ export class BrowserContext implements PageContext {
   private requestContext: APIRequestContext | null = null;
 
   constructor(session: Session, options: ContextOptions = {}) {
+    contextSessions.set(this, session);
     this.session = session;
     this.options = options;
     this.extraHeaders = checkHeaders(options.extraHTTPHeaders ?? {});

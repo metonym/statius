@@ -27,7 +27,7 @@ and passes it every argument it doesn't own, so `-t`, `--retry`,
 | `--serve <command>`          | starts a server unless `--base-url` already answers, and stops it after |
 | `--workers <n>`              | files at once, one browser each; 1 by default                           |
 | `--daemon`                   | lease Chromium from the machine's daemon; see below                     |
-| `--mem-mb <mb>`              | fail the run when its RSS passes <mb> MB, after the last test           |
+| `--mem-mb <mb>`              | fail when test and browser RSS pass <mb> MB, after the last test        |
 
 On Linux, `statius install webkit --with-deps` also installs WebKit's
 apt packages, and keeps them beside the browsers:
@@ -151,15 +151,29 @@ free disk in `diskFreeMb`, and profile disk in `profilesMb`.
 ```
 
 `statius test --mem-mb 512` holds the run's measured RSS to 512 MB:
-after the file's last test it prints
-`MEM_MB=<measured> BUDGET_MB=512 PASS` or `FAIL`,
-and a `FAIL` fails the run.
-Measured, not guessed: RSS is the test process's own
-`process.memoryUsage` RSS, free disk is the filesystem's.
+the test process's and its browser's together.
+After the file's last test it prints
+`MEM_MB=<total> TEST_MB=<test> BROWSER_MB=<browser> BUDGET_MB=512 PASS`
+or `FAIL`, and a `FAIL` fails the run.
+`MEM_MB` is the sum the budget holds; before the browser counted,
+it was the test process alone.
+Measured, not guessed: `TEST_MB` is the test process's own
+`process.memoryUsage` RSS; `BROWSER_MB` is the RSS `ps` reads for the
+browser's processes and their descendants,
+read before the file's pages close, and free disk is the filesystem's.
+Chromium names its processes over CDP (`SystemInfo.getProcessInfo`):
+the browser, its renderers, GPU and network service.
+A daemon's browser counts every run's pages, not this run's alone.
+When the browser can't be measured, `BROWSER_MB=null` ends with the
+reason, and `MEM_MB` is the test process alone:
+on macOS, WebKit's helpers run as XPC services that launchd starts,
+outside its process tree.
 
 | Run | RSS MiB | Heap MiB | Free disk MiB | Rows | Wall ms | Rows/min |
 | --- | --- | --- | --- | --- | --- | --- |
 | test process, one file | 20.27 | - | - | - | - | - |
+| test process, one page on Chromium | 41.91 | - | - | - | - | - |
+| Chromium's process tree, that page | 169.81 | - | - | - | - | - |
 | daemon, one browser leased | 28.53 | 1.44 | 22506.62 | - | - | - |
 | daemon, 56 trivial rows warm | - | - | - | 56 | 1585 | 2119.9 |
 

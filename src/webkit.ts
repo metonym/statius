@@ -28,7 +28,7 @@ import type {
   Viewport,
   WaitUntil,
 } from "./driver.ts";
-import { nowMs, processEnv } from "./env.ts";
+import { hostPlatform, nowMs, processEnv } from "./env.ts";
 import { inPageError, StatiusError } from "./errors.ts";
 import {
   flag,
@@ -52,6 +52,8 @@ type Send = (method: string, params?: JsonRecord) => Promise<JsonRecord>;
 type Handler = (method: string, params: JsonRecord) => void;
 
 interface Connection {
+  /** The launcher's pid; the browser and its helpers descend from it. */
+  readonly pid: number;
   readonly browser: Send;
   /** Sends to a page proxy, for the domains WebKit runs in the UI process. */
   proxy(pageProxyId: string): Send;
@@ -192,6 +194,7 @@ async function connect(): Promise<Connection> {
   }
 
   return {
+    pid: running.pid,
     browser,
     proxy,
     attach(pageProxyId, handler) {
@@ -240,6 +243,19 @@ export async function connectWebKit(): Promise<BrowserDriver> {
         browserContextId: id,
       });
       return createContext(connection, id, () => contexts.delete(id));
+    },
+    // On macOS, WebKit's web content, network and GPU processes are XPC
+    // services launchd starts, outside the browser's process tree, and
+    // shared by every WebKit running, so they can't be measured as its.
+    processIds() {
+      if (hostPlatform()?.startsWith("mac"))
+        return Promise.reject(
+          new StatiusError(
+            "ST_UNSUPPORTED_PLATFORM",
+            "WebKit's helpers on macOS run as XPC services, outside its process tree",
+          ),
+        );
+      return Promise.resolve([connection.pid]);
     },
     async disconnect() {
       await mapLimit([...contexts], COMMANDS_AT_ONCE, (browserContextId) =>

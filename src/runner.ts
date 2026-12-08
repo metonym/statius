@@ -15,7 +15,12 @@ import {
 import { join } from "node:path";
 
 import type { BrowserName } from "./browsers.ts";
-import { checkMemBudget, measureRssMb, parseMemMb } from "./budget.ts";
+import {
+  checkRunMemBudget,
+  formatRunMemReport,
+  measureRssMb,
+  parseMemMb,
+} from "./budget.ts";
 import {
   type Browser,
   BrowserContext,
@@ -386,21 +391,25 @@ export function createTest(mode: Mode): TestType<Fixtures> {
   // Set by `statius test --timing`, through the environment, since bun
   // test runs this module in its own process.
   const timingCheck = env.STATIUS_TIMING === "1";
-  // The run's measured RSS budget, set by `--mem-mb` through the
-  // environment, since bun test runs this module in its own process.
+  // The run's measured RSS budget, test process and browser, set by
+  // `--mem-mb` through the environment, since bun test runs this
+  // module in its own process.
   const memBudgetMb = parseMemMb(env.STATIUS_MEM_MB);
   const file = Bun.main;
 
   try {
     bunAfterAll(async () => {
+      // Measured before the mode closes its pages, so the browser
+      // still holds what the file's tests made.
       const mem =
         memBudgetMb === null
           ? null
-          : checkMemBudget(measureRssMb(), memBudgetMb);
-      if (mem !== null)
-        console.log(
-          `MEM_MB=${mem.measuredMb} BUDGET_MB=${mem.budgetMb} ${mem.pass ? "PASS" : "FAIL"}`,
-        );
+          : checkRunMemBudget(
+              measureRssMb(),
+              await session.browserMemory(),
+              memBudgetMb,
+            );
+      if (mem !== null) console.log(formatRunMemReport(mem));
       try {
         await mode.dispose();
       } finally {
@@ -408,7 +417,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       }
       if (mem !== null && !mem.pass)
         throw new Error(
-          `statius: RSS ${mem.measuredMb} MB passes the budget ${mem.budgetMb} MB`,
+          `statius: RSS ${mem.measuredMb} MB (test ${mem.testMb}, browser ${mem.browserMb ?? "unmeasured"}) passes the budget ${mem.budgetMb} MB`,
         );
     });
   } catch {
