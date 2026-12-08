@@ -161,8 +161,11 @@ Measured, not guessed: RSS is the test process's own
 | --- | --- | --- | --- | --- | --- | --- |
 | test process, one file | 20.27 | - | - | - | - | - |
 | daemon, one browser leased | 28.53 | 1.44 | 22506.62 | - | - | - |
-| daemon, 56 rows warm | - | - | - | 56 | 1585 | 2119.9 |
+| daemon, 56 trivial rows warm | - | - | - | 56 | 1585 | 2119.9 |
 
+Each of the 56 rows only navigates to a static page
+and takes a screenshot, on a browser the daemon kept warm,
+with no settle and nothing to wait for.
 The cold run of the same 56 rows took 1,602 ms,
 so warm reuse saves the launch on rows this small;
 the win grows with host-page loads the rows skip.
