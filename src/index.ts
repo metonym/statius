@@ -11,6 +11,18 @@ export {
   installedExecutable,
   WEBKIT_REVISION,
 } from "./browsers.ts";
+export {
+  type BudgetTableEntry,
+  checkMemBudget,
+  dirSizeMb,
+  formatBudgetTable,
+  freeDiskMb,
+  measureHeapMb,
+  measureRssMb,
+  MEM_BUDGET_ENV,
+  type MemBudgetReport,
+  parseMemMb,
+} from "./budget.ts";
 export type {
   PlaywrightProject,
   PlaywrightTestConfig,

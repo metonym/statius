@@ -27,6 +27,7 @@ and passes it every argument it doesn't own, so `-t`, `--retry`,
 | `--serve <command>`          | starts a server unless `--base-url` already answers, and stops it after |
 | `--workers <n>`              | files at once, one browser each; 1 by default                           |
 | `--daemon`                   | lease Chromium from the machine's daemon; see below                     |
+| `--mem-mb <mb>`              | fail the run when its RSS passes <mb> MB, after the last test           |
 
 On Linux, `statius install webkit --with-deps` also installs WebKit's
 apt packages, and keeps them beside the browsers:
@@ -133,6 +134,38 @@ a one-file run skips the browser's launch,
 the host page's load and the server's start.
 CI runs once per job, so leave it off there.
 WebKit runs without it.
+
+`statius daemon status` accounts leases and budgets in one JSON answer:
+`totalLeases` and `totalWaitedMs` ever and waited, `runLeases` per run,
+the daemon's measured RSS and heap in `memoryMb` and `heapMb`,
+free disk in `diskFreeMb`, and profile disk in `profilesMb`.
+
+```json
+{
+  "totalLeases": 1,
+  "totalWaitedMs": 196,
+  "memoryMb": 28.53,
+  "diskFreeMb": 22506.62,
+  "profilesMb": 0.08
+}
+```
+
+`statius test --mem-mb 512` holds the run's measured RSS to 512 MB:
+after the file's last test it prints
+`MEM_MB=<measured> BUDGET_MB=512 PASS` or `FAIL`,
+and a `FAIL` fails the run.
+Measured, not guessed: RSS is the test process's own
+`process.memoryUsage` RSS, free disk is the filesystem's.
+
+| Run | RSS MiB | Heap MiB | Free disk MiB | Rows | Wall ms | Rows/min |
+| --- | --- | --- | --- | --- | --- | --- |
+| test process, one file | 20.27 | - | - | - | - | - |
+| daemon, one browser leased | 28.53 | 1.44 | 22506.62 | - | - | - |
+| daemon, 56 rows warm | - | - | - | 56 | 1585 | 2119.9 |
+
+The cold run of the same 56 rows took 1,602 ms,
+so warm reuse saves the launch on rows this small;
+the win grows with host-page loads the rows skip.
 
 ## Fast motion
 

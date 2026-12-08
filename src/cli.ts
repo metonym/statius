@@ -15,6 +15,7 @@ import {
   browsersDirectory,
   webkitOs,
 } from "./browsers.ts";
+import { parseMemMb } from "./budget.ts";
 import { cacheKey } from "./cache-key.ts";
 import {
   askDaemon,
@@ -34,7 +35,7 @@ Usage:
                   [--cache-key]
   statius test [--browser chromium|webkit] [--base-url <url>]
                   [--serve <command>] [--workers <n>] [--daemon]
-                  [--timing] [bun test arguments]
+                  [--mem-mb <mb>] [--timing] [bun test arguments]
   statius daemon [status|stop]
 
 install     download browser builds into the cache (STATIUS_BROWSERS
@@ -53,6 +54,8 @@ test        run bun test with statius preloaded, so files importing
   --daemon    lease Chromium from the machine's daemon, started if none
               runs: browsers and host pages stay warm between runs, at
               most 2 browsers serve every run, and --serve stays up
+  --mem-mb    fail the run when its measured RSS passes <mb> megabytes,
+              checked after the file's last test
   --timing    rerun each passing test with every transition instant,
               then with each element that animated instant alone; fail
               it with the first variant that breaks it
@@ -214,6 +217,7 @@ const OWN_OPTIONS = {
   serve: { type: "string" },
   workers: { type: "string" },
   daemon: { type: "boolean" },
+  "mem-mb": { type: "string" },
   timing: { type: "boolean" },
 } as const;
 
@@ -245,6 +249,11 @@ async function runTests(args: readonly string[]): Promise<number> {
   );
   if (!Number.isInteger(workers) || workers < 1)
     return usageError("--workers needs a whole number of at least 1");
+  const memGiven = values["mem-mb"] !== undefined;
+  const memRaw = typeof values["mem-mb"] === "string" ? values["mem-mb"] : "";
+  const memMb = memGiven ? parseMemMb(memRaw) : null;
+  if (memGiven && memMb === null)
+    return usageError("--mem-mb needs a number of megabytes more than 0");
   const baseUrl =
     typeof values["base-url"] === "string"
       ? values["base-url"]
@@ -301,6 +310,7 @@ async function runTests(args: readonly string[]): Promise<number> {
           ? { STATIUS_DAEMON: "1", STATIUS_RUN: `${process.pid}-${nowMs()}` }
           : {}),
         ...(values.timing === true ? { STATIUS_TIMING: "1" } : {}),
+        ...(memMb !== null ? { STATIUS_MEM_MB: String(memMb) } : {}),
       },
     },
   );

@@ -3,6 +3,8 @@
 // host page a file kept is there for the next run's first file. Runs,
 // worktrees and agents share at most two browsers. It also keeps a run's
 // `--serve` command up between runs. It exits after it's been idle.
+// Status accounts leases, its measured RSS and heap, and free disk,
+// so warm parity names its cost.
 //
 // Each request is one line of JSON on a Unix socket, answered by one.
 // A lease lasts as long as its connection: a run that ends, or crashes,
@@ -12,6 +14,12 @@ import { rmSync } from "node:fs";
 import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 
+import {
+  dirSizeMb,
+  freeDiskMb,
+  measureHeapMb,
+  measureRssMb,
+} from "./budget.ts";
 import {
   forgetChromium,
   launchChromium,
@@ -75,6 +83,12 @@ export async function runDaemon(version: string): Promise<void> {
   const serves = new Map<string, Serve>();
   const launching = new Map<string, Promise<Browser>>();
   let leases = 0;
+  // Lease accounting: every lease ever, the time runs waited for
+  // one, and the open leases per run, so status names what warm
+  // parity costs the machine.
+  let totalLeases = 0;
+  let totalWaitedMs = 0;
+  const runLeases = new Map<string, number>();
   // A run holding a server keeps the daemon up, `--daemon` or not: its
   // server would go with it.
   let serveHolds = 0;
@@ -129,12 +143,16 @@ export async function runDaemon(version: string): Promise<void> {
     }
     browser.leases++;
     leases++;
+    totalLeases++;
+    const waitedMs = Math.round(nowMs() - started);
+    totalWaitedMs += waitedMs;
+    runLeases.set(run, (runLeases.get(run) ?? 0) + 1);
     return {
       reply: {
         ok: true,
         url: browser.running.url,
         profile: browser.running.profile,
-        waitedMs: Math.round(nowMs() - started),
+        waitedMs,
       },
       browser,
     };
@@ -168,12 +186,23 @@ export async function runDaemon(version: string): Promise<void> {
   }
 
   function status(): Reply {
+    const heldBrowsers = [...browsers.values()].flat();
     return {
       ok: true,
       version,
       pid: process.pid,
       leases,
-      browsers: [...browsers.values()].flat().map((b) => ({
+      totalLeases,
+      totalWaitedMs,
+      runLeases: Object.fromEntries(runLeases),
+      memoryMb: measureRssMb(),
+      heapMb: measureHeapMb(),
+      diskFreeMb: freeDiskMb(),
+      profilesMb: heldBrowsers.reduce(
+        (sum, b) => sum + dirSizeMb(b.running.profile),
+        0,
+      ),
+      browsers: heldBrowsers.map((b) => ({
         profile: b.running.profile,
         leases: b.leases,
       })),
@@ -193,7 +222,7 @@ export async function runDaemon(version: string): Promise<void> {
     process.exit(0);
   }
 
-  const held = new WeakMap<object, Browser>();
+  const held = new WeakMap<object, { browser: Browser; run: string }>();
   const holdsServe = new WeakSet<object>();
   rmSync(socketPath, { force: true });
   Bun.listen<{ buffer: string }>({
@@ -219,9 +248,10 @@ export async function runDaemon(version: string): Promise<void> {
             const args = Array.isArray(request.args)
               ? request.args.map(String)
               : [];
-            const leased = await lease(args, text(request, "run") ?? "");
+            const run = text(request, "run") ?? "";
+            const leased = await lease(args, run);
             reply = leased.reply;
-            held.set(socket, leased.browser);
+            held.set(socket, { browser: leased.browser, run });
           } else if (op === "serve" && isRecord(request)) {
             reply = await serve(
               text(request, "command") ?? "",
@@ -249,11 +279,14 @@ export async function runDaemon(version: string): Promise<void> {
           serveHolds--;
           lastActive = nowMs();
         }
-        const browser = held.get(socket);
-        if (!browser) return;
+        const hold = held.get(socket);
+        if (!hold) return;
         held.delete(socket);
-        browser.leases--;
+        hold.browser.leases--;
         leases--;
+        const left = (runLeases.get(hold.run) ?? 1) - 1;
+        if (left <= 0) runLeases.delete(hold.run);
+        else runLeases.set(hold.run, left);
         lastActive = nowMs();
       },
     },
