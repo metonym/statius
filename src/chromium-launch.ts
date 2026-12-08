@@ -21,13 +21,16 @@ import { installedExecutable } from "./browsers.ts";
 import { nowMs, processEnv } from "./env.ts";
 import { StatiusError } from "./errors.ts";
 
-// Deterministic freeze: when `STATIUS_FREEZE=1`, append
-// the frozen set so parity lens readbacks repeat. The
-// set pins GL on SwiftShader, autoplay, sRGB color,
-// font rendering, and the compositor. `STATIUS_CHROME_
-// EXTRA_ARGS` adds the same flags from parity without
-// a rebuild, split on whitespace, no quotes needed.
-const FREEZE_CHROME_ARGS: readonly string[] = [
+/**
+ * The flags `STATIUS_FREEZE=1` appends so two runs paint the same
+ * pixels: WebGL on SwiftShader (headless already falls back to it;
+ * the flags keep it on builds that drop the fallback), autoplay,
+ * sRGB color, font rendering, and the compositor. Device scale is
+ * left to each context, so a 2x row stays 2x. The one copy:
+ * libraries read it here rather than keep their own.
+ * `STATIUS_CHROME_EXTRA_ARGS` adds more, split on whitespace.
+ */
+export const FREEZE_CHROME_ARGS: readonly string[] = [
   "--use-angle=swiftshader",
   "--enable-unsafe-swiftshader",
   "--use-gl=angle",
@@ -35,7 +38,6 @@ const FREEZE_CHROME_ARGS: readonly string[] = [
   "--enable-features=AllowSwiftShaderFallback",
   "--autoplay-policy=no-user-gesture-required",
   "--force-color-profile=srgb",
-  "--force-device-scale-factor=1",
   "--font-render-hinting=none",
   "--disable-font-subpixel-positioning",
   "--disable-lcd-text",

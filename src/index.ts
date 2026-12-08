@@ -23,6 +23,7 @@ export {
   type MemBudgetReport,
   parseMemMb,
 } from "./budget.ts";
+export { FREEZE_CHROME_ARGS } from "./chromium-launch.ts";
 export type {
   PlaywrightProject,
   PlaywrightTestConfig,

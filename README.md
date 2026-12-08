@@ -235,6 +235,16 @@ A checked test runs 2 + k times, where k is the number of elements that
 animated, and takes as many times as long.
 Run it on the tests a change touches, or nightly, not on every run.
 
+## Frozen pixels
+
+`STATIUS_FREEZE=1` launches Chromium with `FREEZE_CHROME_ARGS`,
+so two runs paint the same pixels: WebGL on SwiftShader,
+autoplay without a gesture, sRGB color,
+unhinted fonts without subpixel or LCD text,
+and every compositor stage before each draw.
+Device scale stays with each context.
+`STATIUS_CHROME_EXTRA_ARGS` adds more flags, split on whitespace.
+
 ## Exit codes
 
 `statius test` exits 0 when every test passed,
