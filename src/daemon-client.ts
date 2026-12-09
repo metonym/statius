@@ -113,19 +113,23 @@ export async function leaseChromium(
   };
 }
 
+type Hold = { release(): void } | { error: string };
+
 // Held until `release`, so the daemon keeps the server and itself up
-// while a run uses it; null when no daemon runs or it couldn't serve.
+// while a run uses it; the daemon's reason when it couldn't serve; null
+// when no daemon answered in time.
 export async function holdServe(
   command: string,
   cwd: string,
   url: string,
   timeoutMs: number,
-): Promise<{ release(): void } | null> {
+): Promise<Hold | null> {
   const opened = await open({ op: "serve", command, cwd, url }, timeoutMs);
   if (!opened) return null;
   if (opened.reply.ok !== true) {
     opened.close();
-    return null;
+    const { error } = opened.reply;
+    return { error: typeof error === "string" ? error : "it didn't say why" };
   }
   return { release: () => opened.close() };
 }

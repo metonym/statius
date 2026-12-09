@@ -15,6 +15,8 @@ export type StatiusErrorCode =
   | "ST_BROWSER_LAUNCH_FAILED"
   /** A browser build's download or unzip failed. */
   | "ST_INSTALL_FAILED"
+  /** The daemon couldn't start `launch`'s `daemon.serve`, or none ran. */
+  | "ST_SERVE_FAILED"
   /** `AxeBuilder` ran in a project without axe-core. */
   | "ST_AXE_MISSING"
   /** An argument or option Playwright rejects, or `hostMode` can't honor. */
@@ -49,6 +51,7 @@ const KINDS: Record<StatiusErrorCode, StatiusErrorKind> = {
   ST_BROWSER_MISSING: "setup",
   ST_BROWSER_LAUNCH_FAILED: "setup",
   ST_INSTALL_FAILED: "setup",
+  ST_SERVE_FAILED: "setup",
   ST_AXE_MISSING: "setup",
   ST_INVALID_ARGUMENT: "usage",
   ST_ALREADY_REGISTERED: "usage",

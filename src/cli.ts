@@ -269,12 +269,17 @@ async function runTests(args: readonly string[]): Promise<number> {
     // Through a running daemon, --daemon or not: the server outlives the
     // run for the next one, and the daemon stays up while a run holds it,
     // so a run that found the daemon's server answering keeps it.
-    held = await holdServe(
+    const hold = await holdServe(
       values.serve,
       process.cwd(),
       baseUrl,
       SERVE_TIMEOUT_MS + 5_000,
     );
+    if (hold && "error" in hold)
+      process.stderr.write(
+        `statius: the daemon couldn't serve: ${hold.error}; this run starts its own\n`,
+      );
+    held = hold && "release" in hold ? hold : null;
     if (!held) {
       const started = await serve(values.serve, baseUrl);
       if (typeof started === "number") return started;

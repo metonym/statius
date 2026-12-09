@@ -26,6 +26,7 @@ import type {
   PopupEvent,
   RouteDecision,
 } from "./driver.ts";
+import { processEnv } from "./env.ts";
 import { StatiusError } from "./errors.ts";
 import { isRecord } from "./json.ts";
 import type * as PageEngineModule from "./page-engine.ts";
@@ -187,11 +188,14 @@ function bundleEngine(): Promise<string> {
 
 /**
  * A test file's session: its browsers, one per set of launch flags, and
- * the page engine.
+ * the page engine. With `daemon`, Chromium is leased from the machine's
+ * daemon when one answers.
+ * @default daemon: `STATIUS_DAEMON=1`, as `statius test --daemon` sets
  */
 export function createSession(
   browserName: BrowserName,
   baseUrl: string,
+  daemon: boolean = processEnv().STATIUS_DAEMON === "1",
 ): Session {
   const drivers = new Map<string, Promise<BrowserDriver>>();
   let engineSource: Promise<string> | null = null;
@@ -208,7 +212,7 @@ export function createSession(
       if (!driver) {
         driver =
           browserName === "chromium"
-            ? connectChromium(ignoreDefaultArgs)
+            ? connectChromium(ignoreDefaultArgs, daemon)
             : connectWebKit();
         drivers.set(key, driver);
       }

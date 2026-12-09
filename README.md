@@ -129,6 +129,17 @@ statius daemon status
 statius daemon stop
 ```
 
+A script leases the same way, and the daemon can keep its dev server up
+too; relative `goto`s resolve against the server's URL,
+and a server that doesn't come up throws `ST_SERVE_FAILED` with the
+daemon's reason:
+
+```ts
+const browser = await chromium.launch({
+  daemon: { serve: { command: "bun run dev", url: "http://localhost:5173/" } },
+});
+```
+
 It's for the loop you run after each edit:
 a one-file run skips the browser's launch,
 the host page's load and the server's start.

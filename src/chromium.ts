@@ -157,12 +157,13 @@ async function connect(running: RunningChromium): Promise<Connection> {
 
 export async function connectChromium(
   ignoreDefaultArgs: readonly string[],
+  daemon: boolean,
 ): Promise<BrowserDriver> {
   const args = chromiumArgs(ignoreDefaultArgs);
-  // With `statius test --daemon`, the daemon's browser, leased for as
-  // long as this file is connected; without one, this worker's own.
-  const lease =
-    processEnv().STATIUS_DAEMON === "1" ? await leaseChromium(args) : null;
+  // With `statius test --daemon` or `launch({ daemon })`, the daemon's
+  // browser, leased for as long as this file is connected; without one,
+  // this worker's own.
+  const lease = daemon ? await leaseChromium(args) : null;
   let running = lease
     ? { url: lease.url, profile: lease.profile }
     : await launchChromium(args);
