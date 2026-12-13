@@ -10,7 +10,7 @@
 // A lease lasts as long as its connection: a run that ends, or crashes,
 // closes it.
 
-import { rmSync } from "node:fs";
+import { rmSync, statSync } from "node:fs";
 import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -55,6 +55,28 @@ interface Serve {
   readonly cwd: string;
   readonly url: string;
   readonly process: Bun.Subprocess;
+  // The folder it started in, by inode: one deleted and written again
+  // has the same path, and a server left in the old one serves nothing.
+  readonly folder: string;
+  // Runs holding it now; another folder's run may stop it only at 0.
+  holds: number;
+  // It has answered once, so it's no longer starting: when it stops
+  // answering, it's dead.
+  ready: boolean;
+}
+
+function folderOf(cwd: string): string {
+  try {
+    const { dev, ino } = statSync(cwd);
+    return `${dev}:${ino}`;
+  } catch {
+    return "";
+  }
+}
+
+async function stopServe(held: Serve): Promise<void> {
+  held.process.kill();
+  await Promise.race([held.process.exited, Bun.sleep(5000)]);
 }
 
 async function answers(url: string): Promise<boolean> {
@@ -158,15 +180,51 @@ export async function runDaemon(version: string): Promise<void> {
     };
   }
 
-  async function serve(command: string, cwd: string, url: string) {
-    if (await answers(url)) return { ok: true, started: false };
+  // The server a run gets must be its own: from its folder as it is
+  // now, and alive. Any other the daemon keeps on the URL, a replaced
+  // folder's or another folder's, stops first, unless a run holds it.
+  async function serve(
+    command: string,
+    cwd: string,
+    url: string,
+  ): Promise<{ reply: Reply; held?: Serve | undefined }> {
     const key = `${cwd}\n${command}`;
+    for (const [other, held] of serves) {
+      if (held.url !== url) continue;
+      const own = other === key && held.folder === folderOf(cwd);
+      if (held.process.exitCode !== null) serves.delete(other);
+      else if (own) continue;
+      else if (held.holds > 0)
+        return {
+          reply: {
+            ok: false,
+            error: `${url} is served from ${held.cwd}, for a run that's using it`,
+          },
+        };
+      else {
+        await stopServe(held);
+        serves.delete(other);
+      }
+    }
     let running = serves.get(key);
-    if (!running || running.process.exitCode !== null) {
+    if (await answers(url)) {
+      if (running) running.ready = true;
+      return { reply: { ok: true, started: false }, held: running };
+    }
+    // Ready once and silent now: dead, whatever its exit code says yet.
+    if (running?.ready) {
+      await stopServe(running);
+      serves.delete(key);
+      running = undefined;
+    }
+    if (!running) {
       running = {
         command,
         cwd,
         url,
+        folder: folderOf(cwd),
+        holds: 0,
+        ready: false,
         process: Bun.spawn(["sh", "-c", command], {
           cwd,
           stdio: ["ignore", "ignore", "ignore"],
@@ -177,12 +235,20 @@ export async function runDaemon(version: string): Promise<void> {
     const deadline = nowMs() + SERVE_TIMEOUT_MS;
     while (!(await answers(url))) {
       if (running.process.exitCode !== null)
-        return { ok: false, error: `${command} exited before serving ${url}` };
+        return {
+          reply: {
+            ok: false,
+            error: `${command} exited before serving ${url}`,
+          },
+        };
       if (nowMs() > deadline)
-        return { ok: false, error: `${command} didn't serve ${url}` };
+        return {
+          reply: { ok: false, error: `${command} didn't serve ${url}` },
+        };
       await Bun.sleep(100);
     }
-    return { ok: true, started: true };
+    running.ready = true;
+    return { reply: { ok: true, started: true }, held: running };
   }
 
   function status(): Reply {
@@ -210,6 +276,8 @@ export async function runDaemon(version: string): Promise<void> {
         command: s.command,
         cwd: s.cwd,
         url: s.url,
+        pid: s.process.pid,
+        holds: s.holds,
       })),
       idleMs: leases > 0 ? 0 : Math.round(nowMs() - lastActive),
     };
@@ -223,7 +291,9 @@ export async function runDaemon(version: string): Promise<void> {
   }
 
   const held = new WeakMap<object, { browser: Browser; run: string }>();
-  const holdsServe = new WeakSet<object>();
+  // The server each connection holds, or null for one the daemon
+  // doesn't own, found answering.
+  const holdsServe = new WeakMap<object, Serve | null>();
   rmSync(socketPath, { force: true });
   Bun.listen<{ buffer: string }>({
     unix: socketPath,
@@ -253,14 +323,16 @@ export async function runDaemon(version: string): Promise<void> {
             reply = leased.reply;
             held.set(socket, { browser: leased.browser, run });
           } else if (op === "serve" && isRecord(request)) {
-            reply = await serve(
+            const served = await serve(
               text(request, "command") ?? "",
               text(request, "cwd") ?? ".",
               text(request, "url") ?? "",
             );
+            reply = served.reply;
             if (reply.ok === true) {
               serveHolds++;
-              holdsServe.add(socket);
+              if (served.held) served.held.holds++;
+              holdsServe.set(socket, served.held ?? null);
             }
           } else if (op === "status") reply = status();
           else if (op === "stop") {
@@ -275,7 +347,10 @@ export async function runDaemon(version: string): Promise<void> {
         socket.write(`${JSON.stringify(reply)}\n`);
       },
       close(socket) {
-        if (holdsServe.delete(socket)) {
+        if (holdsServe.has(socket)) {
+          const serving = holdsServe.get(socket);
+          if (serving) serving.holds--;
+          holdsServe.delete(socket);
           serveHolds--;
           lastActive = nowMs();
         }

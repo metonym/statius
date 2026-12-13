@@ -121,6 +121,10 @@ next run.
 At most 2 browsers serve every run, worktree and agent on the machine,
 and a new run waits, up to 15 s, while the load average is past the
 core count.
+A server it keeps is the folder's that asked for it:
+one whose folder was deleted and written again, or that died,
+starts again, and another folder's server on the same URL stops first,
+unless a run is using it.
 A run that can't reach it launches its own browser, as without it.
 
 ```sh
