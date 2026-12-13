@@ -156,8 +156,9 @@ There is no `playwright.config.ts`.
 `defineConfig` returns its argument so an old config still loads,
 typed as Playwright types it, so a misspelled key fails to compile,
 but statius reads its settings from `statius test`'s flags:
-`--base-url` for `use.baseURL`, `--serve` for `webServer`,
-`--workers` for `workers`, and bun test's own `--retry` and `--shard`.
+`--base-url` for `use.baseURL`, `--serve`
+and `--serve-ci` for `webServer`, `--workers` for `workers`,
+and bun test's own `--retry` and `--shard`.
 
 ## Not implemented yet
 

@@ -34,8 +34,9 @@ Usage:
   statius install [chromium] [webkit] [--with-deps] [--background]
                   [--cache-key]
   statius test [--browser chromium|webkit] [--base-url <url>]
-                  [--serve <command>] [--workers <n>] [--daemon]
-                  [--mem-mb <mb>] [--timing] [bun test arguments]
+                  [--serve <command>] [--serve-ci <command>]
+                  [--workers <n>] [--[no-]daemon] [--mem-mb <mb>]
+                  [--timing] [bun test arguments]
   statius daemon [status|stop]
 
 install     download browser builds into the cache (STATIUS_BROWSERS
@@ -49,11 +50,16 @@ test        run bun test with statius preloaded, so files importing
   --browser   chromium (default) or webkit
   --base-url  the URL page.goto("/x") resolves against
   --serve     a command that serves --base-url; started unless the URL
-              already answers, stopped after the run
+              already answers, stopped after the run; {port} in it is
+              --base-url's port
+  --serve-ci  the command to serve with in place of --serve when CI is
+              set
   --workers   files run at once (default 1); one browser per worker
   --daemon    lease Chromium from the machine's daemon, started if none
               runs: browsers and host pages stay warm between runs, at
-              most 2 browsers serve every run, and --serve stays up
+              most 2 browsers serve every run, and --serve stays up.
+              On unless CI is set; --no-daemon or STATIUS_DAEMON=0
+              turns it off
   --mem-mb    fail the run when its measured RSS passes <mb> megabytes,
               checked after the file's last test
   --timing    rerun each passing test with every transition instant,
@@ -185,6 +191,7 @@ const SERVE_TIMEOUT_MS = 120_000;
 // and an exit code when the command fails to serve.
 async function serve(
   command: string,
+  flag: string,
   url: string,
 ): Promise<Bun.Subprocess | null | number> {
   if (await answers(url)) return null;
@@ -195,14 +202,14 @@ async function serve(
   while (!(await answers(url))) {
     if (server.exitCode !== null) {
       process.stderr.write(
-        `statius: --serve exited with ${server.exitCode} before ${url} answered\n`,
+        `statius: ${flag} exited with ${server.exitCode} before ${url} answered\n`,
       );
       return 1;
     }
     if (nowMs() > deadline) {
       server.kill();
       process.stderr.write(
-        `statius: ${url} didn't answer within ${SERVE_TIMEOUT_MS / 1000} s of --serve\n`,
+        `statius: ${url} didn't answer within ${SERVE_TIMEOUT_MS / 1000} s of ${flag}\n`,
       );
       return 1;
     }
@@ -211,10 +218,42 @@ async function serve(
   return server;
 }
 
+// `CI` as CI services set it; empty, `0` or `false` says it isn't.
+function onCi(): boolean {
+  const ci = processEnv().CI;
+  return ci !== undefined && ci !== "" && ci !== "0" && ci !== "false";
+}
+
+type DaemonChoice =
+  | { readonly on: boolean; readonly by: "flag" | "env" | "default" }
+  | { readonly error: string };
+
+// `--daemon` or `--no-daemon`, else `STATIUS_DAEMON`, else on unless CI
+// is set: CI runs once per job, so a warm daemon would only linger.
+function daemonChoice(flag: unknown): DaemonChoice {
+  if (typeof flag === "boolean") return { on: flag, by: "flag" };
+  const env = processEnv().STATIUS_DAEMON ?? "";
+  if (env === "1" || env === "true") return { on: true, by: "env" };
+  if (env === "0" || env === "false") return { on: false, by: "env" };
+  if (env !== "")
+    return {
+      error: `STATIUS_DAEMON: ${JSON.stringify(env)} isn't 1, true, 0 or false`,
+    };
+  return { on: !onCi(), by: "default" };
+}
+
+// The port `{port}` stands for: the URL's own, else its scheme's.
+function portOf(url: string): string | null {
+  if (!URL.canParse(url)) return null;
+  const { port, protocol } = new URL(url);
+  return port || (protocol === "https:" ? "443" : "80");
+}
+
 const OWN_OPTIONS = {
   browser: { type: "string" },
   "base-url": { type: "string" },
   serve: { type: "string" },
+  "serve-ci": { type: "string" },
   workers: { type: "string" },
   daemon: { type: "boolean" },
   "mem-mb": { type: "string" },
@@ -229,6 +268,7 @@ async function runTests(args: readonly string[]): Promise<number> {
     options: OWN_OPTIONS,
     strict: false,
     allowPositionals: true,
+    allowNegative: true,
     tokens: true,
   });
   const passthrough: string[] = [];
@@ -258,19 +298,36 @@ async function runTests(args: readonly string[]): Promise<number> {
     typeof values["base-url"] === "string"
       ? values["base-url"]
       : (processEnv().STATIUS_BASE_URL ?? "");
-  const daemon =
-    values.daemon === true && (await ensureDaemon(import.meta.path));
-  if (values.daemon === true && !daemon)
+  for (const flag of ["serve", "serve-ci"] as const)
+    if (typeof values[flag] === "string" && !baseUrl)
+      return usageError(`--${flag} needs --base-url to wait on`);
+  const serveFlag =
+    typeof values["serve-ci"] === "string" && onCi() ? "serve-ci" : "serve";
+  const given = values[serveFlag];
+  const port = portOf(baseUrl);
+  if (typeof given === "string" && given.includes("{port}") && port === null)
+    return usageError(
+      `--${serveFlag} has {port}, but --base-url ${JSON.stringify(baseUrl)} isn't a URL`,
+    );
+  const serveCommand =
+    typeof given === "string" ? given.replaceAll("{port}", port ?? "") : null;
+  const choice = daemonChoice(values.daemon);
+  if ("error" in choice) return usageError(choice.error);
+  if (choice.on && choice.by === "default")
+    process.stderr.write(
+      "statius: leasing from the daemon, since CI isn't set; --no-daemon or STATIUS_DAEMON=0 runs without it\n",
+    );
+  const daemon = choice.on && (await ensureDaemon(import.meta.path));
+  if (choice.on && !daemon)
     process.stderr.write("statius: no daemon; this run launches its own\n");
   let server: Bun.Subprocess | null = null;
   let held: { release(): void } | null = null;
-  if (typeof values.serve === "string") {
-    if (!baseUrl) return usageError("--serve needs --base-url to wait on");
+  if (serveCommand !== null) {
     // Through a running daemon, --daemon or not: the server outlives the
     // run for the next one, and the daemon stays up while a run holds it,
     // so a run that found the daemon's server answering keeps it.
     const hold = await holdServe(
-      values.serve,
+      serveCommand,
       process.cwd(),
       baseUrl,
       SERVE_TIMEOUT_MS + 5_000,
@@ -281,7 +338,7 @@ async function runTests(args: readonly string[]): Promise<number> {
       );
     held = hold && "release" in hold ? hold : null;
     if (!held) {
-      const started = await serve(values.serve, baseUrl);
+      const started = await serve(serveCommand, `--${serveFlag}`, baseUrl);
       if (typeof started === "number") return started;
       server = started;
     }
@@ -311,9 +368,11 @@ async function runTests(args: readonly string[]): Promise<number> {
         STATIUS_BROWSER: browser,
         STATIUS_BASE_URL: baseUrl,
         STATIUS_WORKERS: String(workers),
+        // Set either way, so a STATIUS_DAEMON=1 that --no-daemon
+        // overrode doesn't reach the tests.
         ...(daemon
           ? { STATIUS_DAEMON: "1", STATIUS_RUN: `${process.pid}-${nowMs()}` }
-          : {}),
+          : { STATIUS_DAEMON: "0" }),
         ...(values.timing === true ? { STATIUS_TIMING: "1" } : {}),
         ...(memMb !== null ? { STATIUS_MEM_MB: String(memMb) } : {}),
       },

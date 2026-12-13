@@ -25,9 +25,25 @@ and passes it every argument it doesn't own, so `-t`, `--retry`,
 | `--browser chromium\|webkit` | the browser; Chromium by default                                        |
 | `--base-url <url>`           | what `page.goto("/x")` resolves against                                 |
 | `--serve <command>`          | starts a server unless `--base-url` already answers, and stops it after |
+| `--serve-ci <command>`       | the server to start instead of `--serve` when `CI` is set               |
 | `--workers <n>`              | files at once, one browser each; 1 by default                           |
-| `--daemon`                   | lease Chromium from the machine's daemon; see below                     |
+| `--[no-]daemon`              | lease Chromium from the machine's daemon; on unless `CI` is set         |
 | `--mem-mb <mb>`              | fail when test and browser RSS pass <mb> MB, after the last test        |
+
+`{port}` in either serve command is `--base-url`'s port,
+so the URL names it once.
+A run on CI often serves a build, and a run on your machine the dev
+server, which rebuilds after each edit:
+
+```sh
+statius test --base-url http://localhost:4173 \
+  --serve "bun run dev --port {port}" \
+  --serve-ci "bun run build && bun run preview --port {port}" ./e2e/
+```
+
+`CI` counts as set unless it's empty, `0` or `false`.
+`STATIUS_BASE_URL` stands in for `--base-url`,
+so a script can leave the port to the environment.
 
 On Linux, `statius install webkit --with-deps` also installs WebKit's
 apt packages, and keeps them beside the browsers:
@@ -113,8 +129,12 @@ so only a worker's first file loads it.
 
 ## The daemon
 
-`statius test --daemon` leases Chromium from one daemon per machine,
+`statius test` leases Chromium from one daemon per machine,
 started by the first run that asks and stopped after 10 idle minutes.
+It does unless `CI` is set, and says so in one line on stderr;
+`--no-daemon` or `STATIUS_DAEMON=0` runs without it,
+and `--daemon` or `STATIUS_DAEMON=1` leases on CI too.
+The flag wins over the variable.
 Its browsers stay up between runs, a host page a file kept is there for
 the next run's first file, and a `--serve` command stays up for the
 next run.
@@ -128,7 +148,7 @@ unless a run is using it.
 A run that can't reach it launches its own browser, as without it.
 
 ```sh
-statius test --daemon --base-url http://localhost:5173 ./e2e/button.test.ts
+statius test --base-url http://localhost:5173 ./e2e/button.test.ts
 statius daemon status
 statius daemon stop
 ```
@@ -147,7 +167,7 @@ const browser = await chromium.launch({
 It's for the loop you run after each edit:
 a one-file run skips the browser's launch,
 the host page's load and the server's start.
-CI runs once per job, so leave it off there.
+CI runs once per job, so there it's off.
 WebKit runs without it.
 
 `statius daemon status` accounts leases and budgets in one JSON answer:
