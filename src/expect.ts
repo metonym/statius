@@ -325,7 +325,7 @@ function register(matchers: CustomMatchers, keys: MatcherKeys): MatcherKeys {
   const wrapped: Record<string, BunMatcher<unknown, unknown[]>> = {};
   for (const [name, matcher] of Object.entries(matchers)) {
     const key = `${name}$${crypto.randomUUID()}`;
-    wrapped[key] = function (received, ...args) {
+    const run: BunMatcher<unknown, unknown[]> = function (received, ...args) {
       const timeoutMs = timeoutOf(args.at(-1));
       const state: ExpectMatcherState = {
         isNot: this.isNot,
@@ -339,6 +339,11 @@ function register(matchers: CustomMatchers, keys: MatcherKeys): MatcherKeys {
         ...(timeoutMs === undefined ? args : args.slice(0, -1)),
       );
     };
+    // bun:test names the matcher in an invalid-return error by the
+    // function's `displayName`, else its source name, never `name` as set
+    // at run time.
+    Object.defineProperty(run, "displayName", { value: name });
+    wrapped[key] = run;
     next.set(name, key);
     LATEST_KEYS.set(name, key);
   }
