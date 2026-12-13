@@ -267,6 +267,26 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
+// Bun frames a rejected assertion at the first frame its stack names,
+// so without this a custom matcher's failure shows this file's source
+// instead of the test's line. A frame of a matcher bun:test registered
+// under a key of its own names no file at all.
+const KEYED_FRAME =
+  /\$[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12} \(/;
+
+function fromCaller(error: Error): Error {
+  const { stack } = error;
+  if (stack === undefined) return error;
+  const lines = stack.split("\n");
+  const kept = lines.filter(
+    (line) =>
+      !/^\s+at /.test(line) ||
+      !(line.includes(`${import.meta.path}:`) || KEYED_FRAME.test(line)),
+  );
+  if (kept.some((line) => /^\s+at /.test(line))) error.stack = kept.join("\n");
+  return error;
+}
+
 const isObject = (value: unknown): value is object =>
   (typeof value === "object" && value !== null) || typeof value === "function";
 
@@ -352,7 +372,7 @@ function runCustom(
   try {
     const result: unknown = Reflect.apply(matcher, chain, [...args, call]);
     return result instanceof Promise
-      ? result.catch((error: unknown) => fail(mode, asError(error)))
+      ? result.catch((error: unknown) => fail(mode, fromCaller(asError(error))))
       : result;
   } catch (error) {
     fail(mode, asError(error));
