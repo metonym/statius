@@ -226,7 +226,17 @@ export async function connectChromium(
       );
     },
     async takeKept(url) {
-      const kept = claimKept(keptDir, url);
+      let kept = claimKept(keptDir, url);
+      // An earlier run's page goes, context and all: the build it loaded
+      // may be gone, and its storage is that run's.
+      while (kept && kept.run !== thisRun()) {
+        await connection
+          .browser("Target.disposeBrowserContext", {
+            browserContextId: kept.browserContextId,
+          })
+          .catch(() => undefined);
+        kept = claimKept(keptDir, url);
+      }
       if (!kept) return null;
       const { browserContextId, targetId } = kept;
       const targets = await connection.browser("Target.getTargets");
@@ -247,7 +257,10 @@ export async function connectChromium(
       ]);
       const page = await attachPage(connection, targetId);
       context.track(page, targetId);
-      const taken: KeptPage = { context, page };
+      const taken: KeptPage = {
+        context,
+        page,
+      };
       return taken;
     },
     // Every process Chrome names: the browser, its renderers, GPU and
@@ -290,7 +303,13 @@ interface Kept {
   readonly browserContextId: string;
   readonly targetId: string;
   readonly url: string;
+  // Recorded because a daemon's browser outlives a run, and the next
+  // run may have rebuilt what the page loaded. "" outside a daemon,
+  // where the browser ends with its run.
+  readonly run: string;
 }
+
+const thisRun = (): string => processEnv().STATIUS_RUN ?? "";
 
 // The host page puts a fixture's query in its URL, so a kept page
 // matches on origin and path.
@@ -327,6 +346,7 @@ function claimOldest(dir: string, room: number): Kept[] {
         browserContextId: raw.browserContextId,
         targetId: "",
         url: "",
+        run: "",
       });
   }
   return evicted;
@@ -354,6 +374,7 @@ function claimKept(dir: string, url: string | undefined): Kept | null {
             browserContextId: raw.browserContextId,
             targetId: raw.targetId,
             url: typeof raw.url === "string" ? raw.url : "",
+            run: typeof raw.run === "string" ? raw.run : "",
           }
         : null;
     if (kept && url !== undefined && samePage(kept.url) !== samePage(url)) {
@@ -445,7 +466,12 @@ function createContext(
       mkdirSync(keptDir, { recursive: true });
       writeFileSync(
         join(keptDir, `${targetId}.json`),
-        JSON.stringify({ browserContextId, targetId, url: page.url() }),
+        JSON.stringify({
+          browserContextId,
+          targetId,
+          url: page.url(),
+          run: thisRun(),
+        }),
       );
       release();
       return Promise.resolve();

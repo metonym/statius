@@ -1,7 +1,8 @@
 // The browser daemon: one process per machine and statius version that
 // owns the Chromiums, so a run leases one instead of launching it, and a
-// host page a file kept is there for the next run's first file. Runs,
-// worktrees and agents share at most two browsers. It also keeps a run's
+// host page a file kept is there for its run's next file, though not
+// the next run's, which may have rebuilt it. Runs, worktrees and agents
+// share at most two browsers. It also keeps a run's
 // `--serve` command up between runs. It exits after it's been idle.
 // Status accounts leases, its measured RSS and heap, and free disk,
 // so warm parity names its cost.

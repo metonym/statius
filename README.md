@@ -180,9 +180,10 @@ It does unless `CI` is set, and says so in one line on stderr;
 `--no-daemon` or `STATIUS_DAEMON=0` runs without it,
 and `--daemon` or `STATIUS_DAEMON=1` leases on CI too.
 The flag wins over the variable.
-Its browsers stay up between runs, a host page a file kept is there for
-the next run's first file, and a `--serve` command stays up for the
-next run.
+Its browsers stay up between runs, and a `--serve` command stays up for
+the next run.
+A host page a file kept is there for that run's next file;
+the next run loads it anew, since its build may have changed.
 At most 2 browsers serve every run, worktree and agent on the machine,
 and a new run waits, up to 15 s, while the load average is past the
 core count.
