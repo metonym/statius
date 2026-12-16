@@ -34,6 +34,10 @@
       "types": "./axe.d.ts",
       "default": "./src/axe.ts"
     },
+    "./ct": {
+      "types": "./ct.d.ts",
+      "default": "./src/ct.ts"
+    },
     "./preload": {
       "default": "./src/preload.ts"
     },

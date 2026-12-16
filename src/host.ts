@@ -64,6 +64,33 @@ const SETTLE = `(async () => {
  * A test with `freshPage` loads the host page anew instead.
  */
 export function hostMode(options: HostOptions): Mode {
+  return hostSession(options).mode;
+}
+
+// A remount doesn't wait for load, fonts included, as a navigation
+// does, and a font that lands mid-test rewraps text and moves the
+// layout. Then two frames, so the fixture's resize observers have
+// measured it and their updates rendered, as a loaded page's have by
+// its first test.
+export async function settleMount(p: Page): Promise<void> {
+  await p.evaluate(() =>
+    document.fonts.ready.then(
+      () =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => resolve());
+          });
+        }),
+    ),
+  );
+}
+
+// `enter` puts a page on the host page with nothing mounted, for a
+// mount that names a component instead of a fixture URL (`ct.ts`).
+export function hostSession(options: HostOptions): {
+  readonly mode: Mode;
+  enter(p: Page): Promise<void>;
+} {
   let context: BrowserContext | undefined;
   let page: Page | undefined;
   let onHost = false;
@@ -108,30 +135,22 @@ export function hostMode(options: HostOptions): Mode {
         mounted = null;
         return p.navigate(url, gotoOptions);
       }
-      if (!onHost) {
-        await p.navigate(options.page);
-        await p.waitForFunction("window.__host !== undefined");
-        onHost = true;
-      }
+      await enter(p);
       mounted = { name: fixture.name, search: fixture.search ?? "" };
       await remount(mounted, false);
-      // A navigation waits for load, fonts included; a remount doesn't.
-      // A font that lands mid-test rewraps text and moves the layout. Then
-      // two frames, so the fixture's resize observers have measured it and
-      // their updates rendered, as a loaded page's have by its first test.
-      await p.evaluate(() =>
-        document.fonts.ready.then(
-          () =>
-            new Promise<void>((resolve) => {
-              requestAnimationFrame(() => {
-                requestAnimationFrame(() => resolve());
-              });
-            }),
-        ),
-      );
+      await settleMount(p);
       return null;
     };
     return p;
+  }
+
+  async function enter(p: Page): Promise<void> {
+    if (!onHost) {
+      await p.navigate(options.page);
+      await p.waitForFunction("window.__host !== undefined");
+      onHost = true;
+    }
+    mounted = null;
   }
 
   // Leaves the host page, so the next `goto` of a fixture loads it anew.
@@ -149,7 +168,7 @@ export function hostMode(options: HostOptions): Mode {
     }
   }
 
-  return {
+  const mode: Mode = {
     async dispose() {
       const keep = onHost && page !== undefined;
       if (context && page && keep) await context.keep(page);
@@ -248,4 +267,5 @@ export function hostMode(options: HostOptions): Mode {
       fresh = false;
     },
   };
+  return { mode, enter };
 }

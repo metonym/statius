@@ -133,6 +133,45 @@ loaded, takes `test.use({ freshPage: true })`:
 its `goto` loads the host page anew,
 and the next test doesn't reuse the page it changed.
 
+## Component tests
+
+`statius/ct` mounts one component at a time on a host page,
+as Playwright's experimental component testing does:
+
+```ts
+import { createComponentTest } from "statius/ct";
+import { expect } from "statius";
+
+const test = createComponentTest({ page: "/ct.html" });
+
+test("counts", async ({ mount }) => {
+  let last = 0;
+  const counter = await mount("Counter", {
+    props: { label: "Count", onIncrement: (n: number) => (last = n) },
+  });
+  await counter.getByRole("button").click();
+  await expect(counter).toContainText("Count 1");
+  await counter.update({ props: { label: "Total" } });
+  await counter.unmount();
+});
+```
+
+`mount` takes a component, by the name the host page registers it under
+or a component whose function name is that name
+(a `.svelte` file the test imports, compiled for the server by
+`svelte-bun/register` in a file marked `@vitest-environment node`),
+and returns a locator for the root, `#root`
+unless `root` says otherwise, with `update` and `unmount`.
+A function in `props` or `on` runs in the test:
+the page gets a stub that calls it, and its arguments cross as JSON,
+as `evaluate`'s do.
+The file's tests share the host page as in host-page mode,
+`freshPage` included.
+
+The host page sets `window.__host` to a `ComponentHost`:
+`mountComponent(name, props, on)`, `updateComponent(props, on)`,
+and `clear()` to unmount.
+
 ## The daemon
 
 `statius test` leases Chromium from one daemon per machine,
