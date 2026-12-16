@@ -1827,6 +1827,12 @@ async function createPage(
       const enabled = decide !== null;
       decide = handler;
       if (enabled === (handler !== null)) return;
+      // A module an earlier document preloaded stays in the memory cache
+      // and loads from it unintercepted, caching disabled or not.
+      if (!enabled)
+        await connection.browser("Playwright.clearMemoryCache", {
+          browserContextId,
+        });
       await updateAll((session) => applyInterception(session, !enabled));
     },
     async setExtraHeaders(headers) {

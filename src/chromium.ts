@@ -1147,6 +1147,14 @@ async function openPage(
       credentials !== null ? "auth" : decide !== null ? "route" : "off";
     if (next === fetchState) return;
     fetchState = next;
+    // compat: a response from the cache never pauses in Fetch, so the
+    // cache is off while it's on, as Playwright does; the setting is the
+    // Network domain's.
+    if (!networkEnabled) {
+      networkEnabled = true;
+      await send("Network.enable");
+    }
+    await send("Network.setCacheDisabled", { cacheDisabled: next !== "off" });
     if (next === "off") await send("Fetch.disable");
     else
       await send("Fetch.enable", {
