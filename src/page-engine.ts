@@ -887,14 +887,36 @@ async function actionPoint(
   )
     Reflect.apply(el.scrollIntoViewIfNeeded, el, [true]);
   const rect = el.getBoundingClientRect();
-  const x = rect.x + (opts.position ? opts.position.x : rect.width / 2);
-  const y = rect.y + (opts.position ? opts.position.y : rect.height / 2);
+  const { x, y } = opts.position
+    ? { x: rect.x + opts.position.x, y: rect.y + opts.position.y }
+    : visibleCenter(el, rect);
   const offset = frameOffset(el);
   if (!opts.force) {
     const reason = interceptor(el, x, y);
     if (reason !== null) return { ok: false, reason };
   }
   return { ok: true, x: x + offset.x, y: y + offset.y };
+}
+
+// compat: Playwright clicks the center of the part of the box inside the
+// viewport, so a target taller or wider than the viewport, scrolled to
+// its middle, is clicked where it shows and not past the edge, where
+// elementFromPoint finds nothing. The viewport is the document's
+// scrolling element's client box: the root's in standards mode, the
+// body's in quirks mode, without scrollbars in either.
+function visibleCenter(el: Element, rect: DOMRect): { x: number; y: number } {
+  const doc = el.ownerDocument;
+  const view = doc.scrollingElement ?? doc.documentElement;
+  const width = view.clientWidth || (doc.defaultView?.innerWidth ?? 0);
+  const height = view.clientHeight || (doc.defaultView?.innerHeight ?? 0);
+  const left = Math.max(rect.left, 0);
+  const top = Math.max(rect.top, 0);
+  const right = Math.min(rect.right, width);
+  const bottom = Math.min(rect.bottom, height);
+  // Wholly outside: the box's own center, which the hit test then reports.
+  if (right <= left || bottom <= top)
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  return { x: (left + right) / 2, y: (top + bottom) / 2 };
 }
 
 function describeElement(el: Element): string {
