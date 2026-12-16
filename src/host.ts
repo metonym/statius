@@ -6,6 +6,7 @@
 import { mapLimit } from "./bounded.ts";
 import { BrowserContext, type Session } from "./context.ts";
 import { StatiusError } from "./errors.ts";
+import { CLEAR_HANDLES } from "./handle.ts";
 import { DEFAULT_VIEWPORT, type NavigateOptions, type Page } from "./page.ts";
 import type { Mode, UseOptions } from "./runner.ts";
 
@@ -39,10 +40,12 @@ export interface HostOptions {
 }
 
 // Page-side calls are source strings: `window.__host` is the page's,
-// and statius doesn't add it to the user's global types.
+// and statius doesn't add it to the user's global types. A test's
+// handles end with it, as its context does in Playwright.
 const SETTLE = `(async () => {
   const host = window.__host;
   host?.clear();
+  ${CLEAR_HANDLES}
   const finite = document.getAnimations().filter((a) => {
     const end = a.effect?.getComputedTiming().endTime;
     return typeof end === "number" && Number.isFinite(end);

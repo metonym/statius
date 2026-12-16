@@ -53,8 +53,17 @@ Where bun test or the browsers work differently, it does what follows.
   and `selectors.setTestIdAttribute`; `selectors` has nothing else.
 - **`waitForLoadState("networkidle")` waits for `load`,**
   as `goto`'s `networkidle` does.
-- **`evaluateHandle` isn't supported.**
-  Return a value instead.
+- **`JSHandle` and `ElementHandle` are minimal:**
+  `evaluate`, `evaluateHandle`, `jsonValue`, `getProperty`,
+  `asElement` and `dispose`, and a handle passes as an
+  `evaluate` argument.
+  An `ElementHandle` has no actions or reads; use a locator for those.
+  `page.evaluateHandle`, `frame.evaluateHandle`,
+  `locator.evaluateHandle`, `locator.elementHandle()`,
+  `locator.elementHandles()` and `page.waitForFunction` return them.
+  There's no `page.$` or `page.$$`.
+  A navigation disposes a page's handles,
+  and in `hostMode` so does the end of the test.
 - **`exposeFunction` and `exposeBinding` expose in the main frame
   only,** where Playwright exposes in every frame,
   so `exposeBinding`'s `source` has `page` and `context` but no `frame`,
@@ -122,13 +131,13 @@ Where bun test or the browsers work differently, it does what follows.
   `page.frames()`, `mainFrame()` and `frame()` reach cross-origin ones
   too: a frame's `evaluate`, locators and actions run in its
   own document.
-- **A frame has `evaluate`, the locators, `frameLocator`, `title`,
-  `content`, `waitForSelector`, `waitForLoadState`,
-  and of the selector shorthands `click`, `fill` and `textContent`.**
-  It has no `goto`, `setContent`, `frameElement()`, `waitForURL`,
-  `waitForFunction` or `evaluateHandle`;
-  the page emits no `frameattached`, `framenavigated`
-  or `framedetached`.
+- **A frame has `evaluate`, `evaluateHandle`, the locators,
+  `frameLocator`, `title`, `content`, `waitForSelector`,
+  `waitForLoadState`, and of the selector shorthands `click`,
+  `fill` and `textContent`.**
+  It has no `goto`, `setContent`, `frameElement()`,
+  `waitForURL` or `waitForFunction`; the page emits no `frameattached`,
+  `framenavigated` or `framedetached`.
 - **A pointer action in a frame looks for the frame's iframe in its
   parent's document,** and not inside a shadow root.
 - **Chromium's headless shell runs every frame in the page's process,**

@@ -70,6 +70,7 @@ export {
   type ValueAssertions,
   type WithValueAssertions,
 } from "./expect.ts";
+export { ElementHandle, JSHandle, type Unboxed } from "./handle.ts";
 export {
   type HostFixture,
   hostMode,

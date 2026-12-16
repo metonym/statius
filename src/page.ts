@@ -34,6 +34,19 @@ import type {
 } from "./driver.ts";
 import { nowMs, processEnv } from "./env.ts";
 import { inPageError, StatiusError } from "./errors.ts";
+import {
+  type ElementHandle,
+  evaluateHandle,
+  handleFor,
+  handleId,
+  HOLD_ELEMENT,
+  HOLD_ELEMENTS,
+  type JSHandle,
+  REVIVE,
+  toPageArg,
+  truthyHandle,
+  type Unboxed,
+} from "./handle.ts";
 import { createInput, type Keyboard, type Mouse } from "./input.ts";
 import { isRecord, number, text } from "./json.ts";
 import {
@@ -839,23 +852,35 @@ export class Page {
     return fromPage<T>(await this.driver.call(ENGINE_CALL, [name, ...args]));
   }
 
-  async evaluate<R, A = undefined>(
+  // compat: the first overload types a handle argument as the object it
+  // holds, as Playwright's do; the second keeps a page assignable to an
+  // interface that declares `fn: (arg: A) => R`.
+  evaluate<R, A = undefined>(
+    fn: ((arg: Unboxed<A>) => R) | string,
+    arg?: A,
+  ): Promise<Awaited<R>>;
+  evaluate<R, A = undefined>(
     fn: ((arg: A) => R) | string,
+    arg?: A,
+  ): Promise<Awaited<R>>;
+  async evaluate<R, A = undefined>(
+    fn: ((arg: Unboxed<A>) => R) | string,
     arg?: A,
   ): Promise<Awaited<R>> {
     if (typeof fn === "string")
       return fromPage<Awaited<R>>(await this.driver.call(EVAL_SOURCE, [fn]));
     const value = await this.driver.call(
-      `function (arg) { return Promise.resolve((${toFunctionSource(fn)})(arg)).then(${SERIALIZE}); }`,
-      [arg],
+      `function (arg) { return Promise.resolve((${toFunctionSource(fn)})(${REVIVE}(arg))).then(${SERIALIZE}); }`,
+      [toPageArg(arg)],
     );
     return fromPage<Awaited<R>>(deserialize(value));
   }
 
-  evaluateHandle(): Promise<never> {
-    return Promise.reject(
-      new Error("evaluateHandle is not supported: return a value instead"),
-    );
+  evaluateHandle<R, A = undefined>(
+    fn: ((arg: Unboxed<A>) => R) | string,
+    arg?: A,
+  ): Promise<JSHandle<Awaited<R>>> {
+    return this.main.evaluateHandle(fn, arg);
   }
 
   /** Installs the page engine in a document that lacks it. */
@@ -1034,24 +1059,32 @@ export class Page {
     await Bun.sleep(timeoutMs);
   }
 
-  async waitForFunction<R, A = undefined>(
+  // compat: overloaded as `evaluate` is, for the same two reasons.
+  waitForFunction<R, A = undefined>(
+    fn: ((arg: Unboxed<A>) => R) | string,
+    arg?: A,
+    options?: TimeoutOptions & { readonly polling?: number | "raf" },
+  ): Promise<JSHandle<Awaited<R>>>;
+  waitForFunction<R, A = undefined>(
     fn: ((arg: A) => R) | string,
     arg?: A,
+    options?: TimeoutOptions & { readonly polling?: number | "raf" },
+  ): Promise<JSHandle<Awaited<R>>>;
+  async waitForFunction<R, A = undefined>(
+    fn: ((arg: Unboxed<A>) => R) | string,
+    arg?: A,
     options: TimeoutOptions & { readonly polling?: number | "raf" } = {},
-  ): Promise<{ jsonValue(): Promise<Awaited<R>>; dispose(): Promise<void> }> {
-    let value: Awaited<R> | undefined;
+  ): Promise<JSHandle<Awaited<R>>> {
+    let handle: JSHandle | null = null;
     await poll(
       async () => {
-        value = await this.evaluate(fn, arg);
-        return Boolean(value);
+        handle = await truthyHandle(this.main, fn, arg);
+        return handle !== null;
       },
       options.timeout ?? ACTION_TIMEOUT_MS,
       "waitForFunction",
     );
-    return {
-      jsonValue: () => Promise.resolve(fromPage<Awaited<R>>(value)),
-      dispose: () => Promise.resolve(),
-    };
+    return fromPage<JSHandle<Awaited<R>>>(handle);
   }
 
   async waitForSelector(
@@ -1354,14 +1387,14 @@ export class Page {
   }
   $eval<R, A = undefined, E extends Element = HTMLElement>(
     selector: string,
-    fn: (element: E, arg: A) => R,
+    fn: (element: E, arg: Unboxed<A>) => R,
     arg?: A,
   ): Promise<Awaited<R>> {
     return this.locator(selector).first().evaluate(fn, arg);
   }
   $$eval<R, A = undefined, E extends Element = HTMLElement>(
     selector: string,
-    fn: (elements: E[], arg: A) => R,
+    fn: (elements: E[], arg: Unboxed<A>) => R,
     arg?: A,
   ): Promise<Awaited<R>> {
     return this.locator(selector).evaluateAll(fn, arg);
@@ -1491,10 +1524,10 @@ const ADD_SCRIPT_URL = `function (src) {
 }`;
 
 const WITH_ELEMENT = (fnSource: string): string =>
-  `function (steps, desc, arg) { const el = window.__statius.resolveOne(steps, desc); if (!el) return { missing: true }; return Promise.resolve((${fnSource})(el, arg)).then((v) => ({ v: (${SERIALIZE})(v) })); }`;
+  `function (steps, desc, arg) { const el = window.__statius.resolveOne(steps, desc); if (!el) return { missing: true }; return Promise.resolve((${fnSource})(el, ${REVIVE}(arg))).then((v) => ({ v: (${SERIALIZE})(v) })); }`;
 
 const WITH_ELEMENTS = (fnSource: string): string =>
-  `function (steps, arg) { return Promise.resolve((${fnSource})(window.__statius.resolve(steps), arg)).then(${SERIALIZE}); }`;
+  `function (steps, arg) { return Promise.resolve((${fnSource})(window.__statius.resolve(steps), ${REVIVE}(arg))).then(${SERIALIZE}); }`;
 
 // compat: as Playwright does, a fill sets the value of the inputs no
 // keyboard could type into (date, color, range), and selects any other
@@ -1734,7 +1767,7 @@ export class Locator {
         const reply = await this.frameRef.call(WITH_ELEMENT(fnSource), [
           this.steps,
           this.description,
-          arg,
+          toPageArg(arg),
         ]);
         if (!isRecord(reply) || reply.missing === true) return false;
         value = deserialize(reply.v);
@@ -1746,8 +1779,20 @@ export class Locator {
     return value;
   }
 
-  async evaluate<R, A = undefined, E extends Element = HTMLElement>(
+  // compat: the second overload keeps a locator assignable to an
+  // interface that declares `fn: (element, arg: A) => R`.
+  evaluate<R, A = undefined, E extends Element = HTMLElement>(
+    fn: (element: E, arg: Unboxed<A>) => R,
+    arg?: A,
+    options?: TimeoutOptions,
+  ): Promise<Awaited<R>>;
+  evaluate<R, A = undefined, E extends Element = HTMLElement>(
     fn: (element: E, arg: A) => R,
+    arg?: A,
+    options?: TimeoutOptions,
+  ): Promise<Awaited<R>>;
+  async evaluate<R, A = undefined, E extends Element = HTMLElement>(
+    fn: (element: E, arg: Unboxed<A>) => R,
     arg?: A,
     options: TimeoutOptions = {},
   ): Promise<Awaited<R>> {
@@ -1756,15 +1801,66 @@ export class Locator {
     );
   }
 
-  async evaluateAll<R, A = undefined, E extends Element = HTMLElement>(
+  evaluateAll<R, A = undefined, E extends Element = HTMLElement>(
+    fn: (elements: E[], arg: Unboxed<A>) => R,
+    arg?: A,
+  ): Promise<Awaited<R>>;
+  evaluateAll<R, A = undefined, E extends Element = HTMLElement>(
     fn: (elements: E[], arg: A) => R,
+    arg?: A,
+  ): Promise<Awaited<R>>;
+  async evaluateAll<R, A = undefined, E extends Element = HTMLElement>(
+    fn: (elements: E[], arg: Unboxed<A>) => R,
     arg?: A,
   ): Promise<Awaited<R>> {
     const value = await this.frameRef.call(
       WITH_ELEMENTS(toFunctionSource(fn)),
-      [this.steps, arg],
+      [this.steps, toPageArg(arg)],
     );
     return fromPage<Awaited<R>>(deserialize(value));
+  }
+
+  /**
+   * Waits for the locator to resolve to one element and evaluates
+   * `fn(element, arg)`, holding what it returns.
+   */
+  async evaluateHandle<R, A = undefined, E extends Element = HTMLElement>(
+    fn: (element: E, arg: Unboxed<A>) => R,
+    arg?: A,
+    options: TimeoutOptions = {},
+  ): Promise<JSHandle<Awaited<R>>> {
+    const id = handleId();
+    const reply = await this.withElement(
+      `(el, arg) => Promise.resolve((${toFunctionSource(fn)})(el, arg[1])).then((v) => (${HOLD_ELEMENT})(v, arg[0]))`,
+      [id, arg],
+      options.timeout,
+    );
+    return fromPage<JSHandle<Awaited<R>>>(handleFor(this.frameRef, id, reply));
+  }
+
+  /** Waits for the locator to resolve to one element, and holds it. */
+  async elementHandle(
+    options: TimeoutOptions = {},
+  ): Promise<ElementHandle<HTMLElement | SVGElement>> {
+    const id = handleId();
+    const reply = await this.withElement(HOLD_ELEMENT, id, options.timeout);
+    return fromPage<ElementHandle<HTMLElement | SVGElement>>(
+      handleFor(this.frameRef, id, reply),
+    );
+  }
+
+  /** Holds every element the locator resolves to now. */
+  async elementHandles(): Promise<ElementHandle<HTMLElement | SVGElement>[]> {
+    const base = handleId();
+    const replies = await this.frameRef.call(WITH_ELEMENTS(HOLD_ELEMENTS), [
+      this.steps,
+      base,
+    ]);
+    return (Array.isArray(replies) ? replies : []).map((reply, i) =>
+      fromPage<ElementHandle<HTMLElement | SVGElement>>(
+        handleFor(this.frameRef, `${base}.${String(i)}`, reply),
+      ),
+    );
   }
 
   async count(): Promise<number> {
@@ -2326,17 +2422,35 @@ export class Frame {
     return { x: above.x + x, y: above.y + y };
   }
 
-  async evaluate<R, A = undefined>(
+  // compat: the first overload types a handle argument as the object it
+  // holds, as Playwright's do; the second keeps a page assignable to an
+  // interface that declares `fn: (arg: A) => R`.
+  evaluate<R, A = undefined>(
+    fn: ((arg: Unboxed<A>) => R) | string,
+    arg?: A,
+  ): Promise<Awaited<R>>;
+  evaluate<R, A = undefined>(
     fn: ((arg: A) => R) | string,
+    arg?: A,
+  ): Promise<Awaited<R>>;
+  async evaluate<R, A = undefined>(
+    fn: ((arg: Unboxed<A>) => R) | string,
     arg?: A,
   ): Promise<Awaited<R>> {
     if (typeof fn === "string")
       return fromPage<Awaited<R>>(await this.call(EVAL_SOURCE, [fn]));
     const value = await this.call(
-      `function (arg) { return Promise.resolve((${toFunctionSource(fn)})(arg)).then(${SERIALIZE}); }`,
-      [arg],
+      `function (arg) { return Promise.resolve((${toFunctionSource(fn)})(${REVIVE}(arg))).then(${SERIALIZE}); }`,
+      [toPageArg(arg)],
     );
     return fromPage<Awaited<R>>(deserialize(value));
+  }
+
+  async evaluateHandle<R, A = undefined>(
+    fn: ((arg: Unboxed<A>) => R) | string,
+    arg?: A,
+  ): Promise<JSHandle<Awaited<R>>> {
+    return fromPage<JSHandle<Awaited<R>>>(await evaluateHandle(this, fn, arg));
   }
 
   async title(): Promise<string> {
