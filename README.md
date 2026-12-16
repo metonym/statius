@@ -127,6 +127,12 @@ On Chromium, a worker keeps its loaded host page for its next file,
 with cookies, storage and permissions cleared,
 so only a worker's first file loads it.
 
+A file's tests share the host page's module state and globals.
+A test that changes them, or that routes a chunk an earlier test already
+loaded, takes `test.use({ freshPage: true })`:
+its `goto` loads the host page anew,
+and the next test doesn't reuse the page it changed.
+
 ## The daemon
 
 `statius test` leases Chromium from one daemon per machine,

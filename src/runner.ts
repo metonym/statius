@@ -55,6 +55,13 @@ export type UseOptions = ContextOptions & {
    * "no-transitions", or `{ instant: "<signature>" }` for one element's.
    */
   readonly timing?: Timing;
+  /**
+   * statius: in `hostMode`, the test loads the host page anew instead of
+   * remounting on the file's page, so module state and globals an
+   * earlier test changed don't reach it, and the page it changed isn't
+   * reused after it. Other modes give every test a fresh page already.
+   */
+  readonly freshPage?: boolean;
   readonly [option: string]: unknown;
 };
 

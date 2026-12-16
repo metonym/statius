@@ -58,12 +58,16 @@ const SETTLE = `(async () => {
  * A mode for `createTest` that runs a file's tests on one host page.
  * Between tests it unmounts the fixture, lets exit animations end,
  * releases keys, and resets the viewport, media, timing and permissions.
+ * A test with `freshPage` loads the host page anew instead.
  */
 export function hostMode(options: HostOptions): Mode {
   let context: BrowserContext | undefined;
   let page: Page | undefined;
   let onHost = false;
   let mounted: Required<HostFixture> | null = null;
+  // Kept from setup, since teardown leaves the page a `freshPage` test
+  // changed and gets only the page.
+  let fresh = false;
 
   async function open(use: UseOptions, session: Session): Promise<Page> {
     // `launchOptions` picks the browser, as a Playwright worker option does.
@@ -127,6 +131,13 @@ export function hostMode(options: HostOptions): Mode {
     return p;
   }
 
+  // Leaves the host page, so the next `goto` of a fixture loads it anew.
+  async function leaveHost(p: Page): Promise<void> {
+    if (onHost) await p.navigate("about:blank");
+    onHost = false;
+    mounted = null;
+  }
+
   function isHost(url: string): boolean {
     try {
       return new URL(url).pathname === options.page;
@@ -166,6 +177,8 @@ export function hostMode(options: HostOptions): Mode {
           `hostMode: ${unshared} needs a fresh context per test, since the file's tests share one; use freshMode`,
         );
       page ??= await open(use, session);
+      fresh = use.freshPage === true;
+      if (fresh) await leaveHost(page);
       if (!context)
         throw new StatiusError(
           "ST_CLOSED",
@@ -227,6 +240,9 @@ export function hostMode(options: HostOptions): Mode {
         contrast: null,
       });
       await context?.clearPermissions();
+      // The page a `freshPage` test changed isn't the next test's.
+      if (fresh) await leaveHost(p);
+      fresh = false;
     },
   };
 }
