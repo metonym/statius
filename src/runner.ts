@@ -111,7 +111,7 @@ export interface TestInfo {
   skip(condition?: boolean, reason?: string): void;
   fixme(condition?: boolean, reason?: string): void;
   fail(condition?: boolean, reason?: string): void;
-  /** Accepted, not applied: bun fixes a test's timeout when it registers. */
+  /** Sets the running test's limit, from its start; 0 is none. */
   setTimeout(timeoutMs: number): void;
   slow(): void;
   attach(
@@ -442,11 +442,28 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     skips: [],
     timeoutMs: null,
   };
+  interface Clock {
+    timeoutMs(): number;
+    set(timeoutMs: number): void;
+  }
   const state: {
     current: Scope;
     running: { readonly fixtures: Fixtures; readonly info: TestInfo } | null;
     hookScope: Scope | null;
-  } = { current: root, running: null, hookScope: null };
+    clock: Clock | null;
+  } = { current: root, running: null, hookScope: null, clock: null };
+
+  // compat: as in Playwright, a change inside a test applies to that
+  // test, and one in a describe to the tests registered after it.
+  function setTimeoutHere(timeoutMs: number): void {
+    if (state.clock) state.clock.set(timeoutMs);
+    else state.current.timeoutMs = timeoutMs;
+  }
+
+  function slowHere(): void {
+    if (state.clock) state.clock.set(state.clock.timeoutMs() * 3);
+    else state.current.timeoutMs = timeoutOf(state.current) * 3;
+  }
 
   function makeInfo(
     titlePath: readonly string[],
@@ -463,15 +480,17 @@ export function createTest(mode: Mode): TestType<Fixtures> {
         use: { viewport: DEFAULT_VIEWPORT, baseURL: baseUrl },
       },
       annotations: [],
-      timeout: defaultTimeoutMs,
+      get timeout() {
+        return state.clock?.timeoutMs() ?? defaultTimeoutMs;
+      },
       outputDir,
       config: { workers },
       outputPath: (...parts) => join(outputDir, ...parts),
       skip: (condition = true, reason) => skipOrMark(condition, reason),
       fixme: (condition = true, reason) => skipOrMark(condition, reason),
       fail: (condition = true, reason) => skipOrMark(condition, reason),
-      setTimeout: () => {},
-      slow: () => {},
+      setTimeout: setTimeoutHere,
+      slow: slowHere,
       attach: () => Promise.resolve(),
     };
   }
@@ -627,24 +646,45 @@ export function createTest(mode: Mode): TestType<Fixtures> {
         animated,
       };
     };
-    // Under --timing bun's timeout is off and each run gets its own, so
-    // a test checked 2 + k times has the time of one per run.
+    // bun's timeout is off and each run gets statius's, since bun reads
+    // a test's limit once, when it registers: a test that calls
+    // `test.setTimeout` re-arms it, and under --timing a test checked
+    // 2 + k times has the time of one per run. 0 is no limit.
     const timed = async (
       ...args: Parameters<typeof attempt>
     ): Promise<Attempt> => {
-      if (!timingCheck) return attempt(...args);
+      const started = performance.now();
       const timer = Promise.withResolvers<Attempt>();
-      const id = setTimeout(() => {
-        timer.resolve({
-          error: new Error(`this test timed out after ${timeoutMs}ms`),
-          skipped: false,
-          animated: [],
-        });
-      }, timeoutMs);
+      let limit = timeoutMs;
+      let id: ReturnType<typeof setTimeout> | undefined;
+      const arm = (): void => {
+        clearTimeout(id);
+        if (limit <= 0) return;
+        const ms = limit;
+        id = setTimeout(
+          () => {
+            timer.resolve({
+              error: new Error(`this test timed out after ${String(ms)}ms`),
+              skipped: false,
+              animated: [],
+            });
+          },
+          Math.max(0, started + ms - performance.now()),
+        );
+      };
+      state.clock = {
+        timeoutMs: () => limit,
+        set: (next) => {
+          limit = next;
+          arm();
+        },
+      };
+      arm();
       try {
         return await Promise.race([attempt(...args), timer.promise]);
       } finally {
         clearTimeout(id);
+        state.clock = null;
       }
     };
     const run = async (): Promise<void> => {
@@ -667,10 +707,9 @@ export function createTest(mode: Mode): TestType<Fixtures> {
         if (next.error) throw timingFailure(variant, next.error);
       }
     };
-    const registered = timingCheck ? 0 : timeoutMs;
     // eslint-disable-next-line bun:test/no-focused-tests -- Playwright's test.only passes through
-    if (kind === "only") bunTest.only(name, run, registered);
-    else bunTest(name, run, registered);
+    if (kind === "only") bunTest.only(name, run, 0);
+    else bunTest(name, run, 0);
   }
 
   // compat: as in Playwright, a `test.skip(condition)` in a beforeAll or
@@ -837,12 +876,8 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       // compat: inside a test, Playwright's test.info() is that test's.
       info: (): TestInfo =>
         state.running?.info ?? makeInfo(state.current.titles),
-      slow: () => {
-        state.current.timeoutMs = timeoutOf(state.current) * 3;
-      },
-      setTimeout: (timeoutMs: number) => {
-        state.current.timeoutMs = timeoutMs;
-      },
+      slow: slowHere,
+      setTimeout: setTimeoutHere,
       extend: <T extends object>(
         fixtures: FixtureDefinitions<T, F>,
       ): TestType<F & T> =>

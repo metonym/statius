@@ -12,10 +12,13 @@ Where bun test or the browsers work differently, it does what follows.
   A skip a `describe` or `beforeAll` decides is a real skip.
 - **`test.fail` is a skip.**
   bun test has no expected failure.
-- **Timeouts are fixed when a test registers.**
-  `test.setTimeout` and `test.slow()` in a `describe` apply to the tests
-  after them; inside a test, `testInfo.setTimeout` does nothing.
-  `STATIUS_TEST_TIMEOUT` sets the default, 30 s.
+- **A test's timeout counts from its setup,** as in Playwright,
+  fixtures and hooks included.
+  `test.setTimeout`, `test.slow()` and `testInfo.setTimeout` inside a
+  test change that test's limit; in a `describe`,
+  they apply to the tests after them.
+  `STATIUS_TEST_TIMEOUT` sets the default, 30 s,
+  and bun test's `--timeout` has no effect.
 - **`testInfo.retry` is 0.**
   bun test's `--retry` doesn't say which attempt runs.
 - **Fixtures set up eagerly, in the order `extend` declared them.**
