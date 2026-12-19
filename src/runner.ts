@@ -12,8 +12,10 @@ import {
   describe as bunDescribe,
   test as bunTest,
 } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 
+import { mapLimit } from "./bounded.ts";
 import type { BrowserName } from "./browsers.ts";
 import {
   checkRunMemBudget,
@@ -40,7 +42,7 @@ import {
 } from "./page.ts";
 import { errorText } from "./poll.ts";
 import { type APIRequestContext, standaloneRequestContext } from "./request.ts";
-import { takeSoftErrors } from "./soft-errors.ts";
+import { takeSoftErrors, withSoftErrors } from "./soft-errors.ts";
 
 /** What `test.use` sets: context options, and option fixtures by name. */
 export type UseOptions = ContextOptions & {
@@ -233,6 +235,7 @@ interface Scope {
   use: UseOptions;
   readonly skips: Skip[];
   timeoutMs: number | null;
+  mode: "default" | "parallel" | "serial";
 }
 
 interface FixtureDefinition {
@@ -242,10 +245,28 @@ interface FixtureDefinition {
 }
 
 const TEST_TIMEOUT_MS = 30_000;
+const CONTEXTS_AT_ONCE = 64;
 
 // `test.skip()` in a running test must stop its body, and only a throw
 // can; the runner catches this one and reports a skip.
 class SkipSignal extends Error {}
+
+interface Clock {
+  timeoutMs(): number;
+  set(timeoutMs: number): void;
+}
+
+// The running test's own state, in async context because parallel
+// tests share this module's process: each attempt carries its
+// fixtures, info and clock, and whichever test is asking reads its
+// own. Fields fill in as the attempt reaches them.
+interface RunningTest {
+  fixtures?: Fixtures;
+  info?: TestInfo;
+  clock: Clock;
+}
+
+const runningTest = new AsyncLocalStorage<RunningTest>();
 
 /** One run of a test's setup, body and teardown. */
 interface Attempt {
@@ -394,6 +415,24 @@ export function createTest(mode: Mode): TestType<Fixtures> {
   const workerFixtures: WorkerFixtures = { browser, browserName };
   const defaultTimeoutMs = envNumber("STATIUS_TEST_TIMEOUT", TEST_TIMEOUT_MS);
   const workers = envNumber("STATIUS_WORKERS", 1);
+  const fullyParallel =
+    env.STATIUS_FULLY_PARALLEL === "1" || env.STATIUS_FULLY_PARALLEL === "true";
+  // Parallel tests in this file at once: the worker count the run
+  // already allows at the file level, so a file's tests together
+  // never exceed what --workers budgets for.
+  let activeConcurrent = 0;
+  const concurrentQueue: (() => void)[] = [];
+  async function withConcurrentSlot(runIt: () => Promise<void>): Promise<void> {
+    if (activeConcurrent >= workers)
+      await new Promise<void>((resolve) => concurrentQueue.push(resolve));
+    activeConcurrent++;
+    try {
+      await runIt();
+    } finally {
+      activeConcurrent--;
+      concurrentQueue.shift()?.();
+    }
+  }
   const outputDir = env.STATIUS_OUTPUT_DIR ?? "test-results";
   // Set by `statius test --timing`, through the environment, since bun
   // test runs this module in its own process.
@@ -441,27 +480,24 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     use: {},
     skips: [],
     timeoutMs: null,
+    mode: "default",
   };
-  interface Clock {
-    timeoutMs(): number;
-    set(timeoutMs: number): void;
-  }
   const state: {
     current: Scope;
-    running: { readonly fixtures: Fixtures; readonly info: TestInfo } | null;
     hookScope: Scope | null;
-    clock: Clock | null;
-  } = { current: root, running: null, hookScope: null, clock: null };
+  } = { current: root, hookScope: null };
 
   // compat: as in Playwright, a change inside a test applies to that
   // test, and one in a describe to the tests registered after it.
   function setTimeoutHere(timeoutMs: number): void {
-    if (state.clock) state.clock.set(timeoutMs);
+    const clock = runningTest.getStore()?.clock;
+    if (clock) clock.set(timeoutMs);
     else state.current.timeoutMs = timeoutMs;
   }
 
   function slowHere(): void {
-    if (state.clock) state.clock.set(state.clock.timeoutMs() * 3);
+    const clock = runningTest.getStore()?.clock;
+    if (clock) clock.set(clock.timeoutMs() * 3);
     else state.current.timeoutMs = timeoutOf(state.current) * 3;
   }
 
@@ -481,7 +517,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       },
       annotations: [],
       get timeout() {
-        return state.clock?.timeoutMs() ?? defaultTimeoutMs;
+        return runningTest.getStore()?.clock.timeoutMs() ?? defaultTimeoutMs;
       },
       outputDir,
       config: { workers },
@@ -501,9 +537,9 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     condition: Condition<Fixtures>,
     reason: string | undefined,
   ): void {
-    if (state.running) {
-      if (holds(condition, state.running.fixtures))
-        throw new SkipSignal(reason);
+    const running = runningTest.getStore();
+    if (running?.fixtures) {
+      if (holds(condition, running.fixtures)) throw new SkipSignal(reason);
       return;
     }
     if (state.hookScope) {
@@ -579,6 +615,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       let error: unknown;
       let skipped = false;
       let animated: readonly string[] = [];
+      let fixtures: Fixtures | undefined;
       try {
         for (const definition of definitions) {
           const { name: fixture, value, options } = definition;
@@ -594,8 +631,12 @@ export function createTest(mode: Mode): TestType<Fixtures> {
             teardowns.unshift(started.teardown);
           } else record[fixture] = value;
         }
-        const fixtures = asFixtures<Fixtures>(record);
-        state.running = { fixtures, info };
+        fixtures = asFixtures<Fixtures>(record);
+        const running = runningTest.getStore();
+        if (running) {
+          running.fixtures = fixtures;
+          running.info = info;
+        }
         takeSoftErrors();
         for (const s of chain)
           for (const skip of s.skips)
@@ -614,7 +655,6 @@ export function createTest(mode: Mode): TestType<Fixtures> {
           );
         } else error = thrown;
       }
-      const fixtures = state.running?.fixtures;
       try {
         if (fixtures)
           for (const s of chain.toReversed())
@@ -624,7 +664,6 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       } catch (thrown) {
         error ??= thrown;
       } finally {
-        state.running = null;
         await mode.teardown(page);
       }
       if (error !== undefined)
@@ -672,19 +711,24 @@ export function createTest(mode: Mode): TestType<Fixtures> {
           Math.max(0, started + ms - performance.now()),
         );
       };
-      state.clock = {
-        timeoutMs: () => limit,
-        set: (next) => {
-          limit = next;
-          arm();
+      const store: RunningTest = {
+        clock: {
+          timeoutMs: () => limit,
+          set: (next) => {
+            limit = next;
+            arm();
+          },
         },
       };
       arm();
       try {
-        return await Promise.race([attempt(...args), timer.promise]);
+        return await withSoftErrors(() =>
+          runningTest.run(store, () =>
+            Promise.race([attempt(...args), timer.promise]),
+          ),
+        );
       } finally {
         clearTimeout(id);
-        state.clock = null;
       }
     };
     const run = async (): Promise<void> => {
@@ -707,8 +751,19 @@ export function createTest(mode: Mode): TestType<Fixtures> {
         if (next.error) throw timingFailure(variant, next.error);
       }
     };
+    const explicit = [...scopeChain(scope)]
+      .reverse()
+      .find((s) => s.mode !== "default")?.mode;
+    const parallel =
+      explicit !== undefined ? explicit === "parallel" : fullyParallel;
+    const runConcurrent = (): Promise<void> => withConcurrentSlot(run);
+    if (kind === "only" && parallel && bunTest.concurrent.only) {
+      // eslint-disable-next-line bun:test/no-focused-tests -- Playwright's test.only passes through
+      bunTest.concurrent.only(name, runConcurrent, 0);
+    }
     // eslint-disable-next-line bun:test/no-focused-tests -- Playwright's test.only passes through
-    if (kind === "only") bunTest.only(name, run, 0);
+    else if (kind === "only") bunTest.only(name, run, 0);
+    else if (parallel) bunTest.concurrent(name, runConcurrent, 0);
     else bunTest(name, run, 0);
   }
 
@@ -733,7 +788,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     titleOrBody: string | DescribeBody,
     detailsOrBody: TestDetails | DescribeBody | undefined,
     maybeBody: DescribeBody | undefined,
-    kind: "describe" | "only" | "skip",
+    kind: "describe" | "only" | "skip" | "serial" | "parallel",
   ): void {
     const body =
       typeof titleOrBody === "function"
@@ -761,6 +816,12 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       use: {},
       skips: kind === "skip" ? [{ condition: true, reason: undefined }] : [],
       timeoutMs: null,
+      mode:
+        kind === "serial"
+          ? "serial"
+          : kind === "parallel"
+            ? "parallel"
+            : "default",
     };
     const run = (): void => {
       state.current = scope;
@@ -776,7 +837,9 @@ export function createTest(mode: Mode): TestType<Fixtures> {
   }
 
   const describeAs =
-    (kind: "describe" | "only" | "skip"): DescribeRegistrar =>
+    (
+      kind: "describe" | "only" | "skip" | "serial" | "parallel",
+    ): DescribeRegistrar =>
     (
       titleOrBody: string | DescribeBody,
       detailsOrBody?: TestDetails | DescribeBody,
@@ -790,11 +853,15 @@ export function createTest(mode: Mode): TestType<Fixtures> {
   const describeApi: Describe = Object.assign(describeAs("describe"), {
     ...variants,
     fixme: describeAs("skip"),
-    serial: Object.assign(describeAs("describe"), variants),
-    parallel: Object.assign(describeAs("describe"), variants),
-    configure: (options: { readonly timeout?: number }) => {
+    serial: Object.assign(describeAs("serial"), variants),
+    parallel: Object.assign(describeAs("parallel"), variants),
+    configure: (options: {
+      readonly mode?: "default" | "parallel" | "serial";
+      readonly timeout?: number;
+    }) => {
       if (options.timeout !== undefined)
         state.current.timeoutMs = options.timeout;
+      if (options.mode !== undefined) state.current.mode = options.mode;
     },
   });
 
@@ -875,7 +942,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
         Promise.resolve().then(body),
       // compat: inside a test, Playwright's test.info() is that test's.
       info: (): TestInfo =>
-        state.running?.info ?? makeInfo(state.current.titles),
+        runningTest.getStore()?.info ?? makeInfo(state.current.titles),
       slow: slowHere,
       setTimeout: setTimeoutHere,
       extend: <T extends object>(
@@ -900,23 +967,26 @@ function widenDetails<F>(
 
 /** A fresh context and page per test, as `@playwright/test` gives. */
 export function freshMode(): Mode {
-  const held: { context: BrowserContext | null } = { context: null };
+  // Each attempt's context, by its page, because teardown gets only
+  // the page and parallel tests hold several contexts at once.
+  const contexts = new Map<Page, BrowserContext>();
   return {
     async setup(use, session) {
       const context = new BrowserContext(session, use);
-      held.context = context;
       if (use.permissions) await context.grantPermissions(use.permissions);
-      return { page: await context.newPage(), context };
+      const page = await context.newPage();
+      contexts.set(page, context);
+      return { page, context };
     },
-    async teardown() {
-      const { context } = held;
-      held.context = null;
+    async teardown(page) {
+      const context = contexts.get(page);
+      contexts.delete(page);
       await context?.close();
     },
     async dispose() {
-      const { context } = held;
-      held.context = null;
-      await context?.close();
+      const held = [...contexts.values()];
+      contexts.clear();
+      await mapLimit(held, CONTEXTS_AT_ONCE, (context) => context.close());
     },
   };
 }

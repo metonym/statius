@@ -26,6 +26,15 @@ Where bun test or the browsers work differently, it does what follows.
 - **Files run on fresh modules.**
   `statius test` always passes `--parallel`,
   which gives each file its own module state.
+- **Tests in a file run one at a time unless asked otherwise.**
+  `describe.parallel` and `describe.configure({ mode: "parallel" })` run
+  their tests at once, as does every test under
+  `statius test --fully-parallel`; `describe.serial`
+  and `configure({ mode: "serial" })` run theirs one at a time
+  even then.
+  At most `--workers` run at once in a file,
+  and in `hostMode` at most that many host pages are leased,
+  so concurrency never exceeds the worker budget either way.
 
 ## The browsers
 
@@ -115,7 +124,7 @@ Where bun test or the browsers work differently, it does what follows.
   pages left.
   It saves no IndexedDB.
 - **`hostMode` throws on the `storageState` option:**
-  its tests share one context, kept warm across files,
+  its tests share one context per host page, kept warm across files,
   so there's no fresh context to load a state into.
   Add the cookies with `context.addCookies` instead.
 - **`hostMode` throws on `bypassCSP`,

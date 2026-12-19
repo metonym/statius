@@ -65,6 +65,10 @@ test        run bun test with statius preloaded, so files importing
   --timing    rerun each passing test with every transition instant,
               then with each element that animated instant alone; fail
               it with the first variant that breaks it
+  --fully-parallel
+              run each file's tests at once, up to --workers at a
+              time; describe.parallel and describe.configure
+              ({ mode: "parallel" }) do the same for their scope
   Every other argument goes to bun test: files, -t, --retry, --shard.
 daemon      the daemon's browsers, leases and servers, or stop it; it
             stops itself after 10 idle minutes
@@ -258,6 +262,7 @@ const OWN_OPTIONS = {
   daemon: { type: "boolean" },
   "mem-mb": { type: "string" },
   timing: { type: "boolean" },
+  "fully-parallel": { type: "boolean" },
 } as const;
 
 async function runTests(args: readonly string[]): Promise<number> {
@@ -374,6 +379,9 @@ async function runTests(args: readonly string[]): Promise<number> {
           ? { STATIUS_DAEMON: "1", STATIUS_RUN: `${process.pid}-${nowMs()}` }
           : { STATIUS_DAEMON: "0" }),
         ...(values.timing === true ? { STATIUS_TIMING: "1" } : {}),
+        ...(values["fully-parallel"] === true
+          ? { STATIUS_FULLY_PARALLEL: "1" }
+          : {}),
         ...(memMb !== null ? { STATIUS_MEM_MB: String(memMb) } : {}),
       },
     },
