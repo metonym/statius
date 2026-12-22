@@ -1,7 +1,6 @@
 #!/usr/bin/env bun
 // statius's command line: install browsers, and run tests on them.
 
-import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -26,7 +25,11 @@ import {
 import { runDaemon } from "./daemon.ts";
 import { hostPlatform, nowMs, processEnv } from "./env.ts";
 import { installBrowser } from "./install.ts";
-import { aptPlan, WEBKIT_APT_PACKAGES } from "./linux-deps.ts";
+import {
+  installAptPackages,
+  systemImage,
+  WEBKIT_APT_PACKAGES,
+} from "./linux-deps.ts";
 
 const USAGE = `statius: Playwright's test API on bun test, over CDP and WebKit's pipe
 
@@ -43,8 +46,8 @@ install     download browser builds into the cache (STATIUS_BROWSERS
             overrides where); with no names, Chromium. --with-deps also
             installs WebKit's apt packages on Linux, through sudo.
             --background returns at once; statius test waits for it.
-            --cache-key prints a key naming the builds, OS and apt list
-            instead, for a CI cache of the browsers folder.
+            --cache-key prints a key naming the builds, OS, apt list and
+            runner image instead, for a CI cache of the browsers folder.
 test        run bun test with statius preloaded, so files importing
             @playwright/test and @axe-core/playwright run unchanged.
   --browser   chromium (default) or webkit
@@ -77,15 +80,6 @@ Exit: 0 done, 1 tests or an install failed, 2 called wrong.`;
 
 const isBrowserName = (value: string): value is BrowserName =>
   value === "chromium" || value === "webkit";
-
-// Stops at the first failure, so a cached install that fails falls back.
-function runAll(commands: readonly string[][]): boolean {
-  return commands.every(
-    (command) =>
-      Bun.spawnSync(command, { stdio: ["ignore", "inherit", "inherit"] })
-        .exitCode === 0,
-  );
-}
 
 function usageError(message: string): number {
   process.stderr.write(`statius: ${message}\nRun statius --help.\n`);
@@ -122,6 +116,7 @@ async function install(args: readonly string[]): Promise<number> {
         platform,
         os,
         apt: deps && os !== null ? (WEBKIT_APT_PACKAGES[os] ?? []) : null,
+        ...(deps ? { image: systemImage() } : {}),
       });
     });
     process.stdout.write(`${keys.join("_")}\n`);
@@ -149,20 +144,25 @@ async function install(args: readonly string[]): Promise<number> {
         process.stderr.write(`statius: no package list for ${os}\n`);
         return 1;
       }
-      const cache = join(browsersDirectory(), "apt", os);
-      const debs = existsSync(cache)
-        ? readdirSync(cache).filter((file) => file.endsWith(".deb"))
-        : [];
       const uid = process.getuid?.() ?? 0;
-      const user = uid === 0 ? null : `${uid}:${process.getgid?.() ?? uid}`;
-      const plan = aptPlan(packages, user, cache, debs);
-      if (plan.cached) {
-        process.stdout.write(
-          `webkit: installing ${debs.length} cached packages\n`,
-        );
-      }
-      if (!(plan.cached && runAll(plan.cached)) && !runAll(plan.fresh))
-        return 1;
+      const key = cacheKey({
+        builds: ["apt"],
+        platform,
+        os,
+        apt: packages,
+        image: systemImage(),
+      });
+      const installed = installAptPackages({
+        packages,
+        user: uid === 0 ? null : `${uid}:${process.getgid?.() ?? uid}`,
+        folder: browsersDirectory(),
+        archive: `${key}.tar`,
+        run: (command) =>
+          Bun.spawnSync([...command], {
+            stdio: ["ignore", "inherit", "inherit"],
+          }).exitCode === 0,
+      });
+      if (!installed) return 1;
     }
     const start = nowMs();
     try {

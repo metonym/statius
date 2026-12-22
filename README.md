@@ -46,9 +46,10 @@ statius test --base-url http://localhost:4173 \
 so a script can leave the port to the environment.
 
 On Linux, `statius install webkit --with-deps` also installs WebKit's
-apt packages, and keeps them beside the browsers:
-a CI cache of the browsers folder (`~/.cache/statius`) restores them,
-and the next install takes them from there instead of the apt mirror.
+apt packages, and keeps every file apt wrote beside the browsers:
+with a CI cache of the browsers folder (`~/.cache/statius`),
+the next install unpacks those files and never runs apt,
+so apt doesn't list the packages as installed.
 In CI, `--background` returns at once and `statius test` waits for the
 install, so it overlaps the rest of the job's setup:
 
@@ -64,9 +65,10 @@ install, so it overlaps the rest of the job's setup:
 - run: bunx statius test --browser webkit ./e2e/
 ```
 
-`--cache-key` prints a key naming the builds, the OS and the apt list,
-so the cache restores across statius releases that keep the
-same browsers.
+`--cache-key` prints a key naming the builds, the OS,
+the apt list and the runner image, so the cache restores across statius
+releases that keep the same browsers,
+and a new runner image starts a new one.
 
 ## What's covered
 
