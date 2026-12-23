@@ -13,7 +13,7 @@
 
 import { rmSync, statSync } from "node:fs";
 import { availableParallelism, loadavg, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import {
   dirSizeMb,
@@ -59,6 +59,8 @@ interface Serve {
   // The folder it started in, by inode: one deleted and written again
   // has the same path, and a server left in the old one serves nothing.
   readonly folder: string;
+  // The scripts its command names, as they were when it started.
+  readonly scripts: string;
   // Runs holding it now; another folder's run may stop it only at 0.
   holds: number;
   // It has answered once, so it's no longer starting: when it stops
@@ -73,6 +75,19 @@ function folderOf(cwd: string): string {
   } catch {
     return "";
   }
+}
+
+const SCRIPT = /[^\s"'=]+\.(?:[cm]?[jt]s|[jt]sx|sh)(?=$|[\s"';&|)])/g;
+
+// Only files the command names: what they import isn't seen, and a log
+// or database beside them would change on every run.
+function scriptsOf(command: string, cwd: string): string {
+  return (command.match(SCRIPT) ?? [])
+    .map((script) => {
+      const stat = statSync(resolve(cwd, script), { throwIfNoEntry: false });
+      return stat ? `${script}:${stat.size}:${stat.mtimeMs}` : script;
+    })
+    .join("\n");
 }
 
 async function stopServe(held: Serve): Promise<void> {
@@ -182,8 +197,8 @@ export async function runDaemon(version: string): Promise<void> {
   }
 
   // The server a run gets must be its own: from its folder as it is
-  // now, and alive. Any other the daemon keeps on the URL, a replaced
-  // folder's or another folder's, stops first, unless a run holds it.
+  // now, running the scripts as they are now, and alive. Any other the
+  // daemon keeps on the URL stops first, unless a run holds it.
   async function serve(
     command: string,
     cwd: string,
@@ -192,7 +207,10 @@ export async function runDaemon(version: string): Promise<void> {
     const key = `${cwd}\n${command}`;
     for (const [other, held] of serves) {
       if (held.url !== url) continue;
-      const own = other === key && held.folder === folderOf(cwd);
+      const own =
+        other === key &&
+        held.folder === folderOf(cwd) &&
+        held.scripts === scriptsOf(command, cwd);
       if (held.process.exitCode !== null) serves.delete(other);
       else if (own) continue;
       else if (held.holds > 0)
@@ -224,6 +242,7 @@ export async function runDaemon(version: string): Promise<void> {
         cwd,
         url,
         folder: folderOf(cwd),
+        scripts: scriptsOf(command, cwd),
         holds: 0,
         ready: false,
         process: Bun.spawn(["sh", "-c", command], {
