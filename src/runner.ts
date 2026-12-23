@@ -26,7 +26,6 @@ import {
 import {
   type Browser,
   BrowserContext,
-  type ContextOptions,
   createBrowser,
   createSession,
   type Session,
@@ -34,39 +33,18 @@ import {
 import type { Viewport } from "./driver.ts";
 import { processEnv } from "./env.ts";
 import { StatiusError } from "./errors.ts";
-import {
-  DEFAULT_VIEWPORT,
-  type Motion,
-  type Page,
-  type Timing,
-} from "./page.ts";
+import { DEFAULT_VIEWPORT, type Page, type Timing } from "./page.ts";
 import { errorText } from "./poll.ts";
 import { type APIRequestContext, standaloneRequestContext } from "./request.ts";
 import { connectSlots } from "./slots.ts";
 import { takeSoftErrors, withSoftErrors } from "./soft-errors.ts";
+import {
+  checkUseOptions,
+  mergeUseOptions,
+  type UseOptions,
+} from "./use-options.ts";
 
-/** What `test.use` sets: context options, and option fixtures by name. */
-export type UseOptions = ContextOptions & {
-  readonly permissions?: readonly string[];
-  /**
-   * statius: "fast" plays animations and transitions at 100x, for a file
-   * that doesn't measure them; "real" by default.
-   */
-  readonly motion?: Motion;
-  /**
-   * statius: pins a timing variant for every run of the test:
-   * "no-transitions", or `{ instant: "<signature>" }` for one element's.
-   */
-  readonly timing?: Timing;
-  /**
-   * statius: in `hostMode`, the test loads the host page anew instead of
-   * remounting on the file's page, so module state and globals an
-   * earlier test changed don't reach it, and the page it changed isn't
-   * reused after it. Other modes give every test a fresh page already.
-   */
-  readonly freshPage?: boolean;
-  readonly [option: string]: unknown;
-};
+export type { UseOptions } from "./use-options.ts";
 
 export interface WorkerFixtures {
   readonly browser: Browser;
@@ -460,6 +438,8 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     // test, so it registers no tests and has nothing to clean up.
   }
 
+  const warned = new Set<string>();
+
   const root: Scope = {
     parent: null,
     titles: [],
@@ -722,10 +702,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     };
     const run = async (): Promise<void> => {
       const chain = scopeChain(scope);
-      const use = chain.reduce<UseOptions>(
-        (merged, s) => ({ ...merged, ...s.use }),
-        {},
-      );
+      const use = mergeUseOptions(chain.map((s) => s.use));
       // A pinned variant is the only one the test runs under.
       const check = timingCheck && use.timing === undefined;
       const first = await timed(chain, use, use.timing ?? null, check);
@@ -921,6 +898,11 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       fail: skipper(),
       describe: describeApi,
       use: (options: UseOptions) => {
+        for (const name of checkUseOptions(options, definitions)) {
+          if (warned.has(name)) continue;
+          warned.add(name);
+          console.warn(`statius: test.use ignores ${name}`);
+        }
         state.current.use = { ...state.current.use, ...options };
       },
       beforeEach: hook("beforeEach"),

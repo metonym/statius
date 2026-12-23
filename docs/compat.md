@@ -23,6 +23,11 @@ Where bun test or the browsers work differently, it does what follows.
   bun test's `--retry` doesn't say which attempt runs.
 - **Fixtures set up eagerly, in the order `extend` declared them.**
   A `worker` fixture lives for the file, the nearest scope bun test has.
+- **`test.use` throws on an option statius doesn't have,** by name,
+  inside `contextOptions` and `launchOptions` too,
+  where Playwright ignores a key it doesn't know.
+  `trace`, `video`, `screenshot` and `headless` don't change what a test
+  checks, so they print one line per file and do nothing.
 - **Files run on fresh modules.**
   `statius test` always passes `--parallel`,
   which gives each file its own module state.
@@ -199,7 +204,8 @@ Each throws or is absent until it lands:
   `page` and `close` work.
 - **Page events:** `download`, `websocket`, `worker`.
 - **Calls into the test:** `addLocatorHandler`.
-- **Context options:** `serviceWorkers`.
+- **Context options:** `serviceWorkers`, `acceptDownloads`, `offline`,
+  `proxy`, and `actionTimeout` and `navigationTimeout`.
   `userAgent`, `geolocation`, `httpCredentials`, `ignoreHTTPSErrors`,
   `bypassCSP` and `testIdAttribute` work.
 - **Artifacts:** traces, video, `page.pdf()`, JS and CSS coverage.
