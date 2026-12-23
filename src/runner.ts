@@ -215,6 +215,8 @@ interface Scope {
   readonly skips: Skip[];
   timeoutMs: number | null;
   mode: "default" | "parallel" | "serial";
+  /** The test whose failure stops a serial scope, until its retry passes. */
+  failed: (() => Promise<void>) | null;
 }
 
 interface FixtureDefinition {
@@ -450,6 +452,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     skips: [],
     timeoutMs: null,
     mode: "default",
+    failed: null,
   };
   const state: {
     current: Scope;
@@ -722,7 +725,27 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       .find((s) => s.mode !== "default")?.mode;
     const parallel =
       explicit !== undefined ? explicit === "parallel" : fullyParallel;
-    const runInSlot = (): Promise<void> => slots.hold(run);
+    // compat: as in Playwright, a failure in a serial group ends it. bun
+    // test runs a `--retry` before the next test, so one that passes lets
+    // the group go on.
+    const runInGroup = async (): Promise<void> => {
+      const chain = scopeChain(scope);
+      const group = chain.find((s) => s.mode === "serial");
+      if (group?.failed && group.failed !== run) {
+        console.log(
+          `(skip) ${[...chain.flatMap((s) => s.titles), title].join(" > ")}: a test before it in its serial group failed`,
+        );
+        return;
+      }
+      try {
+        await run();
+        if (group) group.failed = null;
+      } catch (error) {
+        if (group) group.failed = run;
+        throw error;
+      }
+    };
+    const runInSlot = (): Promise<void> => slots.hold(runInGroup);
     if (kind === "only" && parallel && bunTest.concurrent.only) {
       // eslint-disable-next-line bun:test/no-focused-tests -- Playwright's test.only passes through
       bunTest.concurrent.only(name, runInSlot, 0);
@@ -788,6 +811,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
           : kind === "parallel"
             ? "parallel"
             : "default",
+      failed: null,
     };
     const run = (): void => {
       state.current = scope;

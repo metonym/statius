@@ -40,6 +40,16 @@ Where bun test or the browsers work differently, it does what follows.
   `--workers` limits the tests running at once over the whole run,
   parallel or not: a file with tests left uses the workers that finished
   theirs, and in `hostMode` it keeps a host page for each.
+  It's 1 by default, where Playwright takes half the cores, and a count,
+  not a percentage.
+- **A file's parallel tests share its process.**
+  `beforeAll` runs once and module state is common to them,
+  where Playwright gives each worker its own.
+- **A failure in `describe.serial` ends the group,** as in Playwright,
+  but the tests after it pass and print `(skip)`,
+  as a run-time skip does.
+  With `--retry`, bun test retries the failed test alone,
+  where Playwright runs the group again.
 
 ## The browsers
 
