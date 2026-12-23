@@ -190,6 +190,11 @@ export interface CDPSession {
     event: string,
     listener: (params: Readonly<Record<string, unknown>>) => void,
   ): void;
+  /** Calls `listener` for the next `event` only; `off` cancels it. */
+  once(
+    event: string,
+    listener: (params: Readonly<Record<string, unknown>>) => void,
+  ): void;
   off(
     event: string,
     listener: (params: Readonly<Record<string, unknown>>) => void,

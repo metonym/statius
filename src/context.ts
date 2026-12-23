@@ -742,6 +742,9 @@ export class BrowserContext implements PageContext {
           `newCDPSession needs Chromium, not ${this.session.browserName}`,
         ),
       );
+    type Listener = Parameters<CDPSession["on"]>[1];
+    // What `once` registered for a listener, by event, so `off` finds it.
+    const waiting = new Map<string, Map<Listener, Listener>>();
     return Promise.resolve({
       send: async <R = Readonly<Record<string, unknown>>>(
         method: string,
@@ -750,8 +753,22 @@ export class BrowserContext implements PageContext {
       on: (event, listener) => {
         protocol.on(event, listener);
       },
+      once: (event, listener) => {
+        const first: Listener = (params) => {
+          protocol.off(event, first);
+          waiting.get(event)?.delete(listener);
+          listener(params);
+        };
+        const byListener = waiting.get(event) ?? new Map<Listener, Listener>();
+        waiting.set(event, byListener.set(listener, first));
+        protocol.on(event, first);
+      },
       off: (event, listener) => {
         protocol.off(event, listener);
+        const first = waiting.get(event)?.get(listener);
+        if (!first) return;
+        protocol.off(event, first);
+        waiting.get(event)?.delete(listener);
       },
       detach: () => Promise.resolve(),
     });
