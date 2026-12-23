@@ -262,10 +262,23 @@ export function hostSession(options: HostOptions): {
       // compat: these leave state in the shared context that a test
       // can't take back: the host page loads once, under the policy it had
       // then; the browser caches a realm's credentials, and pools a
-      // connection it made past a certificate error.
-      const unshared = (
-        ["bypassCSP", "httpCredentials", "ignoreHTTPSErrors"] as const
-      ).find((name) => use[name] !== undefined && use[name] !== false);
+      // connection it made past a certificate error. The rest are set as
+      // the page opens.
+      const kept = {
+        baseURL: session.baseUrl,
+        bypassCSP: false,
+        deviceScaleFactor: 1,
+        hasTouch: false,
+        httpCredentials: undefined,
+        ignoreHTTPSErrors: false,
+        isMobile: false,
+        javaScriptEnabled: true,
+        locale: undefined,
+        timezoneId: undefined,
+      };
+      const unshared = Object.entries(kept).find(
+        ([name, value]) => use[name] !== undefined && use[name] !== value,
+      )?.[0];
       if (unshared)
         throw new StatiusError(
           "ST_INVALID_ARGUMENT",
@@ -296,6 +309,8 @@ export function hostSession(options: HostOptions): {
         // The same for the user agent, geolocation and test id attribute;
         // a test without one gets the default.
         await context.useOptions(use);
+        await page.emulateMedia(use);
+        if (use.permissions) await context.grantPermissions(use.permissions);
         // Park the pointer where no fixture renders.
         await page.mouse.move(viewport.width - 1, viewport.height - 1);
         return { page, context };

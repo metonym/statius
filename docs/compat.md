@@ -142,7 +142,11 @@ Where bun test or the browsers work differently, it does what follows.
   the host page loads once, under the policy it had then;
   the browser caches a realm's credentials;
   and it pools a connection it made past a certificate error.
-  It sets `userAgent`, `geolocation` and `testIdAttribute` per test,
+  It throws too on what is set as a page opens:
+  `baseURL`, `deviceScaleFactor`, `hasTouch`, `isMobile`,
+  `javaScriptEnabled`, `locale` and `timezoneId`.
+  It sets `userAgent`, `geolocation`, `testIdAttribute`,
+  `permissions` and the media options per test,
   and a test without one gets the default back.
 
 ## Frames
