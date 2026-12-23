@@ -208,14 +208,19 @@ export async function connectChromium(
   });
   // compat: Chromium reports a popup only to a browser-wide auto-attach;
   // a page's own session gets its frames and workers only.
-  await connection.browser("Target.setAutoAttach", {
-    autoAttach: true,
-    waitForDebuggerOnStart: true,
-    flatten: true,
-    filter: [{ type: "page" }],
-  });
+  const [about] = await Promise.all([
+    connection.browser("Browser.getVersion"),
+    connection.browser("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+      filter: [{ type: "page" }],
+    }),
+  ]);
   return {
     name: "chromium",
+    // "HeadlessChrome/156.0.8078.4"
+    version: requireText(about, "product", "getVersion").replace(/^.*\//, ""),
     // Chromium sets the locale per page, in `setLocale`.
     async newContext(options) {
       const reply = await connection.browser("Target.createBrowserContext", {

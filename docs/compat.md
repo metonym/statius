@@ -55,6 +55,10 @@ Where bun test or the browsers work differently, it does what follows.
   Its `send` returns what the caller names,
   `send<{ nodes: AXNode[] }>("Accessibility.getFullAXTree")`, since
   statius doesn't ship the protocol's types.
+- **`browser.version()` in a test file knows the browser once a page
+  has opened.**
+  Before that it names the build statius installs,
+  or throws when `STATIUS_CHROMIUM_PATH` names another.
 - **`javaScriptEnabled: false`** stops the page's scripts;
   statius's own calls still run.
 - **`addScriptTag({ content })` evaluates the content** instead of

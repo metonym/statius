@@ -7,6 +7,7 @@
 // site swaps that process, so the target changes under the page.
 
 import { mapLimit } from "./bounded.ts";
+import { WEBKIT_VERSION } from "./browsers.ts";
 import { protocolCookies } from "./cookies.ts";
 import type {
   Box,
@@ -85,8 +86,7 @@ const FRAME_DETACHED = "the frame has been detached";
 const CONTEXT_WAIT_MS = 10_000;
 
 // compat: Playwright reports its WebKit as this Safari, on every platform.
-const USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15";
+const USER_AGENT = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${WEBKIT_VERSION} Safari/605.1.15`;
 
 function debugging(): boolean {
   return Boolean(processEnv().STATIUS_DEBUG);
@@ -226,6 +226,7 @@ export async function connectWebKit(): Promise<BrowserDriver> {
   const contexts = new Set<string>();
   return {
     name: "webkit",
+    version: WEBKIT_VERSION,
     async newContext(options) {
       const reply = await connection.browser("Playwright.createContext");
       const id = requireText(reply, "browserContextId", "createContext");

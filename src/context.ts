@@ -7,7 +7,11 @@ import { join } from "node:path";
 
 import type { BindingCallback } from "./binding.ts";
 import { mapLimit } from "./bounded.ts";
-import type { BrowserName } from "./browsers.ts";
+import {
+  type BrowserName,
+  CHROMIUM_VERSION,
+  WEBKIT_VERSION,
+} from "./browsers.ts";
 import { type BrowserMemory, measureProcessTreeMb } from "./budget.ts";
 import { connectChromium } from "./chromium.ts";
 import {
@@ -160,6 +164,8 @@ export interface Session {
    * now; null with the reason when there's none or one can't be.
    */
   browserMemory(): Promise<BrowserMemory>;
+  /** The connected browser's version; the pinned build's before that. */
+  version(): string;
   /** Disconnects every browser the session used. */
   end(): Promise<void>;
 }
@@ -199,6 +205,7 @@ export function createSession(
 ): Session {
   const drivers = new Map<string, Promise<BrowserDriver>>();
   let engineSource: Promise<string> | null = null;
+  let version: string | null = null;
   return {
     browserName,
     baseUrl,
@@ -214,6 +221,10 @@ export function createSession(
           browserName === "chromium"
             ? connectChromium(ignoreDefaultArgs, daemon)
             : connectWebKit();
+        driver.then(
+          (connected) => (version = connected.version),
+          () => undefined,
+        );
         drivers.set(key, driver);
       }
       return driver;
@@ -235,6 +246,15 @@ export function createSession(
       // leaves the number out.
       if (reasons.length > 0) return { mb: null, reason: reasons.join("; ") };
       return measureProcessTreeMb(pids);
+    },
+    version() {
+      if (version !== null) return version;
+      if (browserName === "webkit") return WEBKIT_VERSION;
+      if (processEnv().STATIUS_CHROMIUM_PATH)
+        throw new Error(
+          "browser.version() needs an open page first when STATIUS_CHROMIUM_PATH is set",
+        );
+      return CHROMIUM_VERSION;
     },
     async end() {
       const open = [...drivers.values()];
@@ -858,7 +878,7 @@ export function createBrowser(session: Session, ownsSession = false): Browser {
       return page;
     },
     contexts: () => [...open],
-    version: () => session.browserName,
+    version: () => session.version(),
     browserType: () => ({ name: () => session.browserName }),
     isConnected: () => state.connected,
     async close() {

@@ -19,6 +19,8 @@ export type BrowserName = "chromium" | "webkit";
 export const CHROMIUM_VERSION = "156.0.8078.4";
 /** The Playwright WebKit build revision statius installs. */
 export const WEBKIT_REVISION = "2370";
+// compat: Playwright reports that build as this Safari.
+export const WEBKIT_VERSION = "27.2";
 // compat: Playwright builds WebKit for macOS 14 from an older revision.
 const WEBKIT_REVISION_MAC14 = "2251";
 

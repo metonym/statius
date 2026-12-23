@@ -370,6 +370,8 @@ export interface KeptPage {
 
 export interface BrowserDriver {
   readonly name: "chromium" | "webkit";
+  /** The browser's version, as Playwright's `browser.version()` gives it. */
+  readonly version: string;
   /** A context; WebKit reads `locale` only when a context starts. */
   newContext(options: {
     readonly locale?: string;
