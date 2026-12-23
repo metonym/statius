@@ -28,6 +28,7 @@ import {
 } from "./chromium-launch.ts";
 import { nowMs, processEnv } from "./env.ts";
 import { isRecord, text } from "./json.ts";
+import { killTree } from "./process-tree.ts";
 
 const BROWSERS_PER_KEY = 2;
 // Two runs share a browser before a second starts: each page is its own
@@ -90,9 +91,12 @@ function scriptsOf(command: string, cwd: string): string {
     .join("\n");
 }
 
+// Until its URL is free: the server may be a child that outlives the
+// command's shell, and would answer for the one started next.
 async function stopServe(held: Serve): Promise<void> {
-  held.process.kill();
-  await Promise.race([held.process.exited, Bun.sleep(5000)]);
+  killTree(held.process);
+  const deadline = nowMs() + 5000;
+  while ((await answers(held.url)) && nowMs() < deadline) await Bun.sleep(50);
 }
 
 async function answers(url: string): Promise<boolean> {
@@ -304,7 +308,7 @@ export async function runDaemon(version: string): Promise<void> {
   }
 
   function shutdown(): void {
-    for (const s of serves.values()) s.process.kill();
+    for (const s of serves.values()) killTree(s.process);
     rmSync(socketPath, { force: true });
     // The browsers' watchdogs stop them when this process exits.
     process.exit(0);

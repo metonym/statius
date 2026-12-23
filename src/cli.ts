@@ -193,6 +193,12 @@ async function answers(url: string): Promise<boolean> {
 
 const SERVE_TIMEOUT_MS = 120_000;
 
+async function stopServer(server: Bun.Subprocess): Promise<void> {
+  const { killTree } = await import("./process-tree.ts");
+  killTree(server);
+  await server.exited;
+}
+
 // Returns null when `url` already answers, since that server is reused,
 // and an exit code when the command fails to serve.
 async function serve(
@@ -213,7 +219,7 @@ async function serve(
       return 1;
     }
     if (nowMs() > deadline) {
-      server.kill();
+      await stopServer(server);
       process.stderr.write(
         `statius: ${url} didn't answer within ${SERVE_TIMEOUT_MS / 1000} s of ${flag}\n`,
       );
@@ -353,7 +359,7 @@ async function runTests(args: readonly string[]): Promise<number> {
   const installed = await waitForBackgroundInstall();
   process.stderr.write(installed.output);
   if (installed.code !== 0) {
-    server?.kill();
+    if (server) await stopServer(server);
     held?.release();
     return 1;
   }
@@ -394,10 +400,7 @@ async function runTests(args: readonly string[]): Promise<number> {
   );
   const code = await tests.exited;
   slots.stop();
-  if (server) {
-    server.kill();
-    await server.exited;
-  }
+  if (server) await stopServer(server);
   held?.release();
   return code === 0 ? 0 : 1;
 }

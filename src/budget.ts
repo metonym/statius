@@ -6,6 +6,12 @@
 
 import { readdirSync, statfsSync, statSync } from "node:fs";
 
+import {
+  findProcessTree,
+  type ProcessRow,
+  readProcessTable,
+} from "./process-tree.ts";
+
 const BYTES_PER_MB = 1024 * 1024;
 
 /** The environment variable `statius test --mem-mb` sets. */
@@ -92,55 +98,17 @@ export type BrowserMemory =
   | { readonly mb: number; readonly reason: null }
   | { readonly mb: null; readonly reason: string };
 
-interface ProcessRow {
-  readonly pid: number;
-  readonly ppid: number;
-  readonly rssKb: number;
-}
-
-// Reads `ps -A -o pid=,ppid=,rss=` output, RSS in kilobytes. A line
-// that isn't three numbers is skipped, so a stray line never throws.
-export function parseProcessTable(output: string): ProcessRow[] {
-  const rows: ProcessRow[] = [];
-  for (const line of output.split("\n")) {
-    const [pid, ppid, rss] = line.trim().split(/\s+/).map(Number);
-    if (pid === undefined || ppid === undefined || rss === undefined) continue;
-    if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
-    if (!Number.isFinite(rss)) continue;
-    rows.push({ pid, ppid, rssKb: rss });
-  }
-  return rows;
-}
-
-// Sums the RSS of `roots` and every descendant, each process once,
-// since Chrome names its children as roots too. Null with the reason
-// when no root is in the table.
 export function processTreeMemory(
   rows: readonly ProcessRow[],
   roots: readonly number[],
 ): BrowserMemory {
-  const children = new Map<number, ProcessRow[]>();
-  const byPid = new Map<number, ProcessRow>();
-  for (const row of rows) {
-    byPid.set(row.pid, row);
-    const siblings = children.get(row.ppid);
-    if (siblings) siblings.push(row);
-    else children.set(row.ppid, [row]);
-  }
-  const seen = new Set<number>();
-  const pending = roots.filter((pid) => byPid.has(pid));
-  if (pending.length === 0)
+  const tree = findProcessTree(rows, roots);
+  if (tree.length === 0)
     return {
       mb: null,
       reason: `no browser process running (pids ${roots.join(", ")})`,
     };
-  let kb = 0;
-  for (let pid = pending.pop(); pid !== undefined; pid = pending.pop()) {
-    if (seen.has(pid)) continue;
-    seen.add(pid);
-    kb += byPid.get(pid)?.rssKb ?? 0;
-    for (const child of children.get(pid) ?? []) pending.push(child.pid);
-  }
+  const kb = tree.reduce((sum, row) => sum + row.rssKb, 0);
   return { mb: megabytes(kb * 1024), reason: null };
 }
 
@@ -149,18 +117,11 @@ export function processTreeMemory(
 // Null with the reason when there are no roots or `ps` fails.
 export function measureProcessTreeMb(roots: readonly number[]): BrowserMemory {
   if (roots.length === 0) return { mb: null, reason: "no browser pid" };
-  let output: string;
   try {
-    const ps = Bun.spawnSync(["ps", "-A", "-o", "pid=,ppid=,rss="], {
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    if (!ps.success)
-      return { mb: null, reason: `ps exited with ${ps.exitCode}` };
-    output = ps.stdout.toString();
+    return processTreeMemory(readProcessTable(), roots);
   } catch (error) {
     return { mb: null, reason: `ps failed: ${String(error)}` };
   }
-  return processTreeMemory(parseProcessTable(output), roots);
 }
 
 /** What a memory budget check found. */
