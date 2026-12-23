@@ -42,6 +42,7 @@ import {
 } from "./page.ts";
 import { errorText } from "./poll.ts";
 import { type APIRequestContext, standaloneRequestContext } from "./request.ts";
+import { connectSlots } from "./slots.ts";
 import { takeSoftErrors, withSoftErrors } from "./soft-errors.ts";
 
 /** What `test.use` sets: context options, and option fixtures by name. */
@@ -417,22 +418,9 @@ export function createTest(mode: Mode): TestType<Fixtures> {
   const workers = envNumber("STATIUS_WORKERS", 1);
   const fullyParallel =
     env.STATIUS_FULLY_PARALLEL === "1" || env.STATIUS_FULLY_PARALLEL === "true";
-  // Parallel tests in this file at once: the worker count the run
-  // already allows at the file level, so a file's tests together
-  // never exceed what --workers budgets for.
-  let activeConcurrent = 0;
-  const concurrentQueue: (() => void)[] = [];
-  async function withConcurrentSlot(runIt: () => Promise<void>): Promise<void> {
-    if (activeConcurrent >= workers)
-      await new Promise<void>((resolve) => concurrentQueue.push(resolve));
-    activeConcurrent++;
-    try {
-      await runIt();
-    } finally {
-      activeConcurrent--;
-      concurrentQueue.shift()?.();
-    }
-  }
+  const slots = connectSlots(
+    env.STATIUS_SLOTS ? Number(env.STATIUS_SLOTS) : null,
+  );
   const outputDir = env.STATIUS_OUTPUT_DIR ?? "test-results";
   // Set by `statius test --timing`, through the environment, since bun
   // test runs this module in its own process.
@@ -445,6 +433,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
 
   try {
     bunAfterAll(async () => {
+      slots.close();
       // Measured before the mode closes its pages, so the browser
       // still holds what the file's tests made.
       const mem =
@@ -756,15 +745,15 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       .find((s) => s.mode !== "default")?.mode;
     const parallel =
       explicit !== undefined ? explicit === "parallel" : fullyParallel;
-    const runConcurrent = (): Promise<void> => withConcurrentSlot(run);
+    const runInSlot = (): Promise<void> => slots.hold(run);
     if (kind === "only" && parallel && bunTest.concurrent.only) {
       // eslint-disable-next-line bun:test/no-focused-tests -- Playwright's test.only passes through
-      bunTest.concurrent.only(name, runConcurrent, 0);
+      bunTest.concurrent.only(name, runInSlot, 0);
     }
     // eslint-disable-next-line bun:test/no-focused-tests -- Playwright's test.only passes through
-    else if (kind === "only") bunTest.only(name, run, 0);
-    else if (parallel) bunTest.concurrent(name, runConcurrent, 0);
-    else bunTest(name, run, 0);
+    else if (kind === "only") bunTest.only(name, runInSlot, 0);
+    else if (parallel) bunTest.concurrent(name, runInSlot, 0);
+    else bunTest(name, runInSlot, 0);
   }
 
   // compat: as in Playwright, a `test.skip(condition)` in a beforeAll or

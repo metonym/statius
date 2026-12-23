@@ -57,7 +57,8 @@ test        run bun test with statius preloaded, so files importing
               --base-url's port
   --serve-ci  the command to serve with in place of --serve when CI is
               set
-  --workers   files run at once (default 1); one browser per worker
+  --workers   tests run at once, across all files (default 1); each
+              worker takes a file at a time and has its own browser
   --daemon    lease Chromium from the machine's daemon, started if none
               runs: browsers and host pages stay warm between runs, at
               most 2 browsers serve every run, and --serve stays up.
@@ -69,9 +70,10 @@ test        run bun test with statius preloaded, so files importing
               then with each element that animated instant alone; fail
               it with the first variant that breaks it
   --fully-parallel
-              run each file's tests at once, up to --workers at a
-              time; describe.parallel and describe.configure
-              ({ mode: "parallel" }) do the same for their scope
+              run a file's tests at once too, so a long file uses the
+              workers that finished; describe.parallel and
+              describe.configure({ mode: "parallel" }) do the same for
+              their scope
   Every other argument goes to bun test: files, -t, --retry, --shard.
 daemon      the daemon's browsers, leases and servers, or stop it; it
             stops itself after 10 idle minutes
@@ -355,6 +357,8 @@ async function runTests(args: readonly string[]): Promise<number> {
     held?.release();
     return 1;
   }
+  const { serveSlots } = await import("./slots.ts");
+  const slots = serveSlots(workers);
   // `--parallel` gives each file fresh modules, which the runner's
   // per-file state needs, even with one worker.
   const tests = Bun.spawn(
@@ -364,6 +368,7 @@ async function runTests(args: readonly string[]): Promise<number> {
       "--preload",
       join(import.meta.dir, "preload.ts"),
       `--parallel=${workers}`,
+      `--max-concurrency=${workers}`,
       ...passthrough,
     ],
     {
@@ -373,6 +378,7 @@ async function runTests(args: readonly string[]): Promise<number> {
         STATIUS_BROWSER: browser,
         STATIUS_BASE_URL: baseUrl,
         STATIUS_WORKERS: String(workers),
+        STATIUS_SLOTS: String(slots.port),
         // Set either way, so a STATIUS_DAEMON=1 that --no-daemon
         // overrode doesn't reach the tests.
         ...(daemon
@@ -387,6 +393,7 @@ async function runTests(args: readonly string[]): Promise<number> {
     },
   );
   const code = await tests.exited;
+  slots.stop();
   if (server) {
     server.kill();
     await server.exited;

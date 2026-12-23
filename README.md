@@ -26,7 +26,8 @@ and passes it every argument it doesn't own, so `-t`, `--retry`,
 | `--base-url <url>`           | what `page.goto("/x")` resolves against                                 |
 | `--serve <command>`          | starts a server unless `--base-url` already answers, and stops it after |
 | `--serve-ci <command>`       | the server to start instead of `--serve` when `CI` is set               |
-| `--workers <n>`              | files at once, one browser each; 1 by default                           |
+| `--workers <n>`              | tests at once over the whole run, one browser each; 1 by default        |
+| `--fully-parallel`           | run a file's tests at once too, so a long file uses idle workers        |
 | `--[no-]daemon`              | lease Chromium from the machine's daemon; on unless `CI` is set         |
 | `--mem-mb <mb>`              | fail when test and browser RSS pass <mb> MB, after the last test        |
 

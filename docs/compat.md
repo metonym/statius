@@ -32,9 +32,9 @@ Where bun test or the browsers work differently, it does what follows.
   `statius test --fully-parallel`; `describe.serial`
   and `configure({ mode: "serial" })` run theirs one at a time
   even then.
-  At most `--workers` run at once in a file,
-  and in `hostMode` at most that many host pages are leased,
-  so concurrency never exceeds the worker budget either way.
+  `--workers` limits the tests running at once over the whole run,
+  parallel or not: a file with tests left uses the workers that finished
+  theirs, and in `hostMode` it keeps a host page for each.
 
 ## The browsers
 
