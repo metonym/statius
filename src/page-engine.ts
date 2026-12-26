@@ -107,7 +107,6 @@ interface PageEngine {
   ) => Promise<Assertion | { error: string }>;
   boundingBox: (el: Element) => Box | null;
   checkedState: (el: Element) => boolean | "mixed";
-  deepActiveElement: () => Element | null;
   installClock: (time?: number) => void;
   isDisabled: (el: Element) => boolean;
   isVisible: (el: Element) => boolean;
@@ -659,10 +658,18 @@ function resolveOne(steps: Step[], describe: string): Element | null {
   return found[0] ?? null;
 }
 
-function deepActiveElement(): Element | null {
-  let el = document.activeElement;
+function deepActiveElement(doc: Document): Element | null {
+  let el = doc.activeElement;
   while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
   return el;
+}
+
+// An iframe's document keeps its active element after focus leaves it, so
+// each iframe around the element must have focus too.
+function isFocused(el: Element): boolean {
+  if (deepActiveElement(el.ownerDocument) !== el) return false;
+  const frame = el.ownerDocument.defaultView?.frameElement;
+  return !frame || isFocused(frame);
 }
 
 interface FramePacer {
@@ -1088,7 +1095,7 @@ function assertElement(
       };
     }
     case "toBeFocused": {
-      const f = deepActiveElement() === el;
+      const f = isFocused(el);
       return { pass: f, actual: f };
     }
     case "toBeChecked": {
@@ -1764,7 +1771,6 @@ export function installPageEngine(): void {
       ),
     boundingBox,
     checkedState,
-    deepActiveElement,
     installClock: clock.installClock,
     isDisabled,
     isVisible,
