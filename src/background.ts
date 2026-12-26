@@ -36,8 +36,9 @@ function files(): Files {
 
 // nohup, so the install outlives this process; the shell writes its exit
 // code when it ends, so a crash reads as a failure, not a hang. The pid
-// file holds the install's own pid, so a wait that gives up can stop it.
-const DETACH = `nohup "$0" -c 'pidfile="$1"; log="$2"; status="$3"; shift 3; "$@" > "$log" 2>&1 & echo $! > "$pidfile"; wait $!; echo $? > "$status.tmp" && mv "$status.tmp" "$status"' "$0" "$@" > /dev/null 2>&1 &`;
+// file holds the install's own pid, so a wait that gives up can stop it,
+// then the shell's, which outlives the install to write that code.
+const DETACH = `nohup "$0" -c 'pidfile="$1"; log="$2"; status="$3"; shift 3; "$@" > "$log" 2>&1 & echo "$! $$" > "$pidfile"; wait $!; echo $? > "$status.tmp" && mv "$status.tmp" "$status"' "$0" "$@" > /dev/null 2>&1 &`;
 
 export function startBackgroundInstall(
   cli: string,
@@ -65,28 +66,33 @@ export function startBackgroundInstall(
   );
 }
 
-function alive(pidFile: string): boolean {
-  if (!existsSync(pidFile)) return true;
-  const pid = Number(readFileSync(pidFile, "utf8").trim());
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+function readPids(pidFile: string): readonly number[] {
+  if (!existsSync(pidFile)) return [];
+  return readFileSync(pidFile, "utf8")
+    .split(/\s+/)
+    .map(Number)
+    .filter((pid) => Number.isInteger(pid) && pid > 0);
 }
 
-function readPid(pidFile: string): number | null {
-  if (!existsSync(pidFile)) return null;
-  const pid = Number(readFileSync(pidFile, "utf8").trim());
-  return Number.isInteger(pid) && pid > 0 ? pid : null;
+function alive(pidFile: string): boolean {
+  const pids = readPids(pidFile);
+  // Not written yet: the install is starting.
+  if (pids.length === 0) return true;
+  return pids.some((pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 // Children first, so apt stops too rather than outliving the wait; sudo
 // passes the signal on to it.
 function stop(pidFile: string): void {
-  const pid = readPid(pidFile);
-  if (pid === null) return;
+  const [pid] = readPids(pidFile);
+  if (pid === undefined) return;
   Bun.spawnSync(["pkill", "-TERM", "-P", String(pid)], {
     stdio: ["ignore", "ignore", "ignore"],
   });
@@ -109,7 +115,7 @@ export async function waitForBackgroundInstall(
   const f = files();
   if (!existsSync(f.started)) return { code: 0, output: "" };
   const deadline = nowMs() + timeoutMs;
-  // A pid file whose process is gone without a status was killed.
+  // A pid file whose processes are gone without a status was killed.
   while (!existsSync(f.status) && alive(f.pid) && nowMs() < deadline)
     await Bun.sleep(200);
   const finished = existsSync(f.status);
