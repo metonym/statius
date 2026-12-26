@@ -329,11 +329,15 @@ function samePage(url: string): string {
 
 // The oldest kept entries past `room`, claimed, oldest first: their
 // contexts are disposed so a newer page can be kept.
-function claimOldest(dir: string, room: number): Kept[] {
+export function claimOldest(dir: string, room: number): Kept[] {
   if (!existsSync(dir)) return [];
   const entries = readdirSync(dir)
     .filter((name) => name.endsWith(".json"))
-    .map((name) => ({ name, at: statSync(join(dir, name)).mtimeMs }))
+    // An entry another process claimed since the listing is gone.
+    .flatMap((name) => {
+      const at = statSync(join(dir, name), { throwIfNoEntry: false })?.mtimeMs;
+      return at === undefined ? [] : [{ name, at }];
+    })
     .sort((a, b) => a.at - b.at);
   const evicted: Kept[] = [];
   for (const { name } of entries.slice(0, Math.max(0, entries.length - room))) {
