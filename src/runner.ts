@@ -904,7 +904,8 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     titleOrBody: string | DescribeBody,
     detailsOrBody: TestDetails | DescribeBody | undefined,
     maybeBody: DescribeBody | undefined,
-    kind: "describe" | "only" | "skip" | "serial" | "parallel",
+    mode: Scope["mode"],
+    kind: "describe" | "only" | "skip",
   ): void {
     const body =
       typeof titleOrBody === "function"
@@ -932,12 +933,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       use: {},
       skips: kind === "skip" ? [{ condition: true, reason: undefined }] : [],
       timeoutMs: null,
-      mode:
-        kind === "serial"
-          ? "serial"
-          : kind === "parallel"
-            ? "parallel"
-            : "default",
+      mode,
       failed: null,
     };
     const run = (): void => {
@@ -955,23 +951,24 @@ export function createTest(mode: Mode): TestType<Fixtures> {
 
   const describeAs =
     (
-      kind: "describe" | "only" | "skip" | "serial" | "parallel",
+      mode: Scope["mode"],
+      kind: "describe" | "only" | "skip" = "describe",
     ): DescribeRegistrar =>
     (
       titleOrBody: string | DescribeBody,
       detailsOrBody?: TestDetails | DescribeBody,
       maybeBody?: DescribeBody,
     ) =>
-      describe(titleOrBody, detailsOrBody, maybeBody, kind);
-  const variants = {
-    only: describeAs("only"),
-    skip: describeAs("skip"),
-  };
-  const describeApi: Describe = Object.assign(describeAs("describe"), {
-    ...variants,
-    fixme: describeAs("skip"),
-    serial: Object.assign(describeAs("serial"), variants),
-    parallel: Object.assign(describeAs("parallel"), variants),
+      describe(titleOrBody, detailsOrBody, maybeBody, mode, kind);
+  const withVariants = (mode: Scope["mode"]) =>
+    Object.assign(describeAs(mode), {
+      only: describeAs(mode, "only"),
+      skip: describeAs(mode, "skip"),
+    });
+  const describeApi: Describe = Object.assign(withVariants("default"), {
+    fixme: describeAs("default", "skip"),
+    serial: withVariants("serial"),
+    parallel: withVariants("parallel"),
     configure: (options: {
       readonly mode?: "default" | "parallel" | "serial";
       readonly timeout?: number;
