@@ -344,14 +344,33 @@ export async function runDaemon(version: string): Promise<void> {
   // The server each connection holds, or null for one the daemon
   // doesn't own, found answering.
   const holdsServe = new WeakMap<object, Serve | null>();
+  function release(socket: object): void {
+    if (holdsServe.has(socket)) {
+      const serving = holdsServe.get(socket);
+      if (serving) serving.holds--;
+      holdsServe.delete(socket);
+      serveHolds--;
+      lastActive = nowMs();
+    }
+    const hold = held.get(socket);
+    if (!hold) return;
+    held.delete(socket);
+    hold.browser.leases--;
+    leases--;
+    const left = (runLeases.get(hold.run) ?? 1) - 1;
+    if (left <= 0) runLeases.delete(hold.run);
+    else runLeases.set(hold.run, left);
+    lastActive = nowMs();
+  }
+
   if (!(await freeSocket(socketPath))) return;
   // Of two daemons starting at once, the second to listen throws, since
   // the path exists by then.
-  Bun.listen<{ buffer: string }>({
+  Bun.listen<{ buffer: string; closed: boolean }>({
     unix: socketPath,
     socket: {
       open(socket) {
-        socket.data = { buffer: "" };
+        socket.data = { buffer: "", closed: false };
       },
       async data(socket, chunk) {
         socket.data.buffer += new TextDecoder().decode(chunk);
@@ -396,25 +415,13 @@ export async function runDaemon(version: string): Promise<void> {
         } catch (error) {
           reply = { ok: false, error: String(error) };
         }
+        // A run stopped during the wait closed before there was a hold.
+        if (socket.data.closed) release(socket);
         socket.write(`${JSON.stringify(reply)}\n`);
       },
       close(socket) {
-        if (holdsServe.has(socket)) {
-          const serving = holdsServe.get(socket);
-          if (serving) serving.holds--;
-          holdsServe.delete(socket);
-          serveHolds--;
-          lastActive = nowMs();
-        }
-        const hold = held.get(socket);
-        if (!hold) return;
-        held.delete(socket);
-        hold.browser.leases--;
-        leases--;
-        const left = (runLeases.get(hold.run) ?? 1) - 1;
-        if (left <= 0) runLeases.delete(hold.run);
-        else runLeases.set(hold.run, left);
-        lastActive = nowMs();
+        socket.data.closed = true;
+        release(socket);
       },
     },
   });
