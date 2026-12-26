@@ -255,7 +255,35 @@ export interface ContextEventMap {
   close: PageContext;
 }
 
-type Listener = (payload: never) => void;
+type Listener = (payload: never) => unknown;
+
+// compat: as with Node's emitters, `off` takes the listener that `once`
+// was given, so each wrapper `once` adds points back to it.
+const ORIGINALS = new WeakMap<Listener, Listener>();
+
+export function wrapOnce<P>(
+  listener: (payload: P) => unknown,
+  off: (wrapper: (payload: P) => void) => unknown,
+): (payload: P) => void {
+  const wrapper = (payload: P): void => {
+    off(wrapper);
+    listener(payload);
+  };
+  ORIGINALS.set(wrapper, listener);
+  return wrapper;
+}
+
+export function removeListener(
+  listeners: Set<Listener> | undefined,
+  listener: Listener,
+): void {
+  if (!listeners || listeners.delete(listener)) return;
+  for (const added of listeners)
+    if (ORIGINALS.get(added) === listener) {
+      listeners.delete(added);
+      return;
+    }
+}
 
 /** A URL glob or RegExp, or a predicate on the request or response. */
 export type UrlMatch<T> =
@@ -722,18 +750,17 @@ export class Page {
     event: K,
     listener: (payload: PageEventMap[K]) => unknown,
   ): this {
-    const wrapper = (payload: PageEventMap[K]): void => {
-      this.off(event, wrapper);
-      listener(payload);
-    };
-    return this.on(event, wrapper);
+    return this.on(
+      event,
+      wrapOnce(listener, (wrapper) => this.off(event, wrapper)),
+    );
   }
 
   off<K extends keyof PageEventMap>(
     event: K,
     listener: (payload: PageEventMap[K]) => unknown,
   ): this {
-    this.listeners.get(event)?.delete(listener);
+    removeListener(this.listeners.get(event), listener);
     return this;
   }
 

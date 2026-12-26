@@ -41,7 +41,9 @@ import {
   type MediaOptions,
   Page,
   type PageContext,
+  removeListener,
   type TimeoutOptions,
+  wrapOnce,
 } from "./page.ts";
 import {
   type APIRequestContext,
@@ -565,18 +567,17 @@ export class BrowserContext implements PageContext {
     event: K,
     listener: (payload: ContextEventMap[K]) => unknown,
   ): this {
-    const wrapper = (payload: ContextEventMap[K]): void => {
-      this.off(event, wrapper);
-      listener(payload);
-    };
-    return this.on(event, wrapper);
+    return this.on(
+      event,
+      wrapOnce(listener, (wrapper) => this.off(event, wrapper)),
+    );
   }
 
   off<K extends keyof ContextEventMap>(
     event: K,
     listener: (payload: ContextEventMap[K]) => unknown,
   ): this {
-    this.listeners.get(event)?.delete(listener);
+    removeListener(this.listeners.get(event), listener);
     return this;
   }
 
