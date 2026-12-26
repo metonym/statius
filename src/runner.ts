@@ -627,17 +627,26 @@ export function createTest(mode: Mode): TestType<Fixtures> {
           );
         } else error = thrown;
       }
-      try {
-        if (fixtures)
-          for (const s of chain.toReversed())
-            for (const hook of s.afterEach) await hook(fixtures, info);
-        for (const teardown of teardowns) await teardown();
-        if (recording) animated = await page.animatedElements();
-      } catch (thrown) {
-        error ??= thrown;
-      } finally {
-        await mode.teardown(page);
+      // compat: as in Playwright, every hook and teardown runs, whatever
+      // one before it threw, and the first error is the test's.
+      const finish = async (step: () => unknown): Promise<void> => {
+        try {
+          await step();
+        } catch (thrown) {
+          error ??= thrown;
+        }
+      };
+      if (fixtures) {
+        const given = fixtures;
+        for (const s of chain.toReversed())
+          for (const hook of s.afterEach) await finish(() => hook(given, info));
       }
+      for (const teardown of teardowns) await finish(teardown);
+      if (recording)
+        await finish(async () => {
+          animated = await page.animatedElements();
+        });
+      await finish(() => mode.teardown(page));
       const soft = takeSoftErrors();
       const thrown =
         error === undefined || error instanceof Error
