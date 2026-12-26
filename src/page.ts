@@ -1577,10 +1577,30 @@ const SET_INPUT_FILES = `function (input, items) {
   input.dispatchEvent(new Event("change", { bubbles: true }));
 }`;
 
+// compat: as Playwright does, a missing or disabled option throws before
+// the selection changes, so the caller waits for it, and a single select
+// takes the first option any choice names.
 const SELECT_OPTION = `function (el, wanted) {
-  const picked = [...el.options].filter((option, i) =>
-    wanted.some((w) => w.value === option.value || w.label === option.label || w.index === i));
-  for (const option of el.options) option.selected = picked.includes(option);
+  if (el.tagName !== "SELECT") throw new Error("not a <select>");
+  const flat = (text) => text.replace(/\\s+/g, " ").trim();
+  const names = (label, option) => flat(label) === flat(option.label);
+  const picked = [];
+  let left = wanted;
+  for (const [i, option] of [...el.options].entries()) {
+    const isWanted = ({ text, value, label, index }) =>
+      (text === undefined || text === option.value || names(text, option)) &&
+      (value === undefined || value === option.value) &&
+      (label === undefined || names(label, option)) &&
+      (index === undefined || index === i);
+    if (!left.some(isWanted)) continue;
+    if (window.__statius.isDisabled(option)) throw new Error("the option is not enabled");
+    picked.push(option);
+    left = el.multiple ? left.filter((want) => !isWanted(want)) : [];
+    if (left.length === 0) break;
+  }
+  if (left.length > 0) throw new Error("no option " + left.map((want) => JSON.stringify(want.text ?? want)).join(", "));
+  el.selectedIndex = -1;
+  for (const option of picked) option.selected = true;
   el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
   return picked.map((option) => option.value);
@@ -2192,8 +2212,8 @@ export class Locator {
     options: TimeoutOptions = {},
   ): Promise<string[]> {
     const list = (Array.isArray(values) ? values : [values]).map(
-      (value: string | OptionChoice): OptionChoice =>
-        typeof value === "string" ? { value, label: value } : value,
+      (value: string | OptionChoice) =>
+        typeof value === "string" ? { text: value } : value,
     );
     const picked = await this.withElement(SELECT_OPTION, list, options.timeout);
     return Array.isArray(picked) ? picked.map(String) : [];
