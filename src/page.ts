@@ -1522,8 +1522,17 @@ const WITH_ELEMENTS = (fnSource: string): string =>
 
 // compat: as Playwright does, a fill sets the value of the inputs no
 // keyboard could type into (date, color, range), and selects any other
-// field's text so typing replaces it.
-const FILL = `function (el, value) {
+// field's text so typing replaces it. A field it can't edit throws, so
+// the caller waits: the text would go to whatever has focus.
+const FILL = `function (el, { value, force }) {
+  const page = window.__statius;
+  const isField = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+  if (!isField && !el.isContentEditable) throw new Error("not an <input>, <textarea> or [contenteditable]");
+  if (!force) {
+    if (!page.isVisible(el)) throw new Error("not visible");
+    if (page.isDisabled(el)) throw new Error("not enabled");
+    if (!page.isEditable(el)) throw new Error("not editable");
+  }
   const setTypes = ["date", "time", "datetime-local", "month", "week", "color", "range"];
   if (el.tagName === "INPUT" && setTypes.includes(el.type)) {
     el.value = value;
@@ -1532,7 +1541,7 @@ const FILL = `function (el, value) {
     return "set";
   }
   el.focus();
-  if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") el.select();
+  if (isField) el.select();
   else {
     const range = document.createRange();
     range.selectNodeContents(el);
@@ -2124,7 +2133,11 @@ export class Locator {
     value: string,
     options: TimeoutOptions & { readonly force?: boolean } = {},
   ): Promise<void> {
-    const mode = await this.withElement(FILL, value, options.timeout);
+    const mode = await this.withElement(
+      FILL,
+      { value, force: options.force ?? false },
+      options.timeout,
+    );
     if (mode === "set") return;
     if (value) await this.pageRef.keyboard.insertText(value);
     else

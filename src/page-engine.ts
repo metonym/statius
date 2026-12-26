@@ -109,6 +109,7 @@ interface PageEngine {
   checkedState: (el: Element) => boolean | "mixed";
   installClock: (time?: number) => void;
   isDisabled: (el: Element) => boolean;
+  isEditable: (el: Element) => boolean;
   isVisible: (el: Element) => boolean;
   resolve: (steps: Step[], scope?: Element | Document) => Element[];
   resolveOne: (steps: Step[], describe: string) => Element | null;
@@ -980,6 +981,14 @@ function isReadOnly(el: Element): boolean {
   return "readOnly" in el && Boolean(el.readOnly);
 }
 
+function isEditable(el: Element): boolean {
+  return (
+    !isDisabled(el) &&
+    !isReadOnly(el) &&
+    el.getAttribute("aria-readonly") !== "true"
+  );
+}
+
 function cssValue(el: Element, name: string): string {
   const style = getComputedStyle(el);
   if (name.includes("-")) return style.getPropertyValue(name);
@@ -1141,10 +1150,7 @@ function assertElement(
         actual: !isDisabled(el),
       };
     case "toBeEditable": {
-      const editable =
-        !isDisabled(el) &&
-        !isReadOnly(el) &&
-        el.getAttribute("aria-readonly") !== "true";
+      const editable = isEditable(el);
       return {
         pass: editable === (options.editable ?? true),
         actual: editable,
@@ -1777,6 +1783,7 @@ export function installPageEngine(): void {
     checkedState,
     installClock: clock.installClock,
     isDisabled,
+    isEditable,
     isVisible,
     resolve,
     resolveOne,
