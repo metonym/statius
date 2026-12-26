@@ -2,7 +2,7 @@
 // up in a few seconds and returns null, so a run without a daemon
 // launches its own browser, as it would without --daemon.
 
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { daemonSocket } from "./daemon.ts";
@@ -137,8 +137,6 @@ export async function holdServe(
 // false when it doesn't come up, and the run goes on without it.
 export async function ensureDaemon(cli: string): Promise<boolean> {
   if (await askDaemon({ op: "status" })) return true;
-  // A socket nothing answers on is left from a daemon that died.
-  rmSync(daemonSocket(statiusVersion()), { force: true });
   Bun.spawnSync(
     [
       "/bin/sh",

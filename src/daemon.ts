@@ -69,6 +69,29 @@ interface Serve {
   ready: boolean;
 }
 
+function inodeOf(path: string): number | undefined {
+  return statSync(path, { throwIfNoEntry: false })?.ino;
+}
+
+// False when a live daemon has the path. It connects instead of asking for
+// a reply, since a busy daemon answers late but a dead one's socket
+// refuses at once.
+async function freeSocket(socketPath: string): Promise<boolean> {
+  const found = inodeOf(socketPath);
+  try {
+    const socket = await Bun.connect({
+      unix: socketPath,
+      socket: { data: () => undefined },
+    });
+    socket.end();
+    return false;
+  } catch {
+    // Unless another daemon starting now has replaced it.
+    if (inodeOf(socketPath) === found) rmSync(socketPath, { force: true });
+    return true;
+  }
+}
+
 function folderOf(cwd: string): string {
   try {
     const { dev, ino } = statSync(cwd);
@@ -309,7 +332,10 @@ export async function runDaemon(version: string): Promise<void> {
 
   function shutdown(): void {
     for (const s of serves.values()) killTree(s.process);
-    rmSync(socketPath, { force: true });
+    // Something may have removed the socket, and another daemon taken
+    // its path.
+    if (inodeOf(socketPath) === socketInode)
+      rmSync(socketPath, { force: true });
     // The browsers' watchdogs stop them when this process exits.
     process.exit(0);
   }
@@ -318,7 +344,9 @@ export async function runDaemon(version: string): Promise<void> {
   // The server each connection holds, or null for one the daemon
   // doesn't own, found answering.
   const holdsServe = new WeakMap<object, Serve | null>();
-  rmSync(socketPath, { force: true });
+  if (!(await freeSocket(socketPath))) return;
+  // Of two daemons starting at once, the second to listen throws, since
+  // the path exists by then.
   Bun.listen<{ buffer: string }>({
     unix: socketPath,
     socket: {
@@ -390,6 +418,7 @@ export async function runDaemon(version: string): Promise<void> {
       },
     },
   });
+  const socketInode = inodeOf(socketPath);
   for (;;) {
     await Bun.sleep(Math.min(30_000, idleMs));
     if (leases === 0 && serveHolds === 0 && nowMs() - lastActive >= idleMs)
