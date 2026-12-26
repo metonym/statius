@@ -1509,13 +1509,18 @@ async function openPage(
     async insertText(value) {
       await send("Input.insertText", { text: value });
     },
-    async tap(x, y) {
+    async tap(x, y, modifiers) {
       await Promise.all([
         send("Input.dispatchTouchEvent", {
           type: "touchStart",
+          modifiers,
           touchPoints: [{ x, y }],
         }),
-        send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }),
+        send("Input.dispatchTouchEvent", {
+          type: "touchEnd",
+          modifiers,
+          touchPoints: [],
+        }),
       ]);
     },
     async screenshot(clip: Box | null, fullPage) {

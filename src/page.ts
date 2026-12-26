@@ -47,7 +47,12 @@ import {
   truthyHandle,
   type Unboxed,
 } from "./handle.ts";
-import { createInput, type Keyboard, type Mouse } from "./input.ts";
+import {
+  createInput,
+  type Keyboard,
+  type Mouse,
+  type Touchscreen,
+} from "./input.ts";
 import { isRecord, number, text } from "./json.ts";
 import {
   NETWORK_EVENTS,
@@ -430,7 +435,7 @@ interface PageClock {
 export class Page {
   readonly keyboard: Keyboard;
   readonly mouse: Mouse;
-  readonly touchscreen: { tap(x: number, y: number): Promise<void> };
+  readonly touchscreen: Touchscreen;
   readonly clock: PageClock;
   readonly localStorage: StorageArea;
   readonly sessionStorage: StorageArea;
@@ -442,6 +447,7 @@ export class Page {
   private viewport: Viewport = DEFAULT_VIEWPORT;
   private deviceScaleFactor = 1;
   private mobile = false;
+  private hasTouch = false;
   private media: MediaState = {
     media: null,
     colorScheme: null,
@@ -500,7 +506,7 @@ export class Page {
     const input = createInput(driver);
     this.keyboard = input.keyboard;
     this.mouse = input.mouse;
-    this.touchscreen = { tap: (x, y) => driver.tap(x, y) };
+    this.touchscreen = input.touchscreen;
     this.localStorage = this.storage("localStorage");
     this.sessionStorage = this.storage("sessionStorage");
     this.clock = {
@@ -561,6 +567,7 @@ export class Page {
     this.deviceScaleFactor = setup.deviceScaleFactor;
     this.mobile = setup.mobile;
     await this.driver.addInitScript(await this.owner.engineSource);
+    this.hasTouch = setup.hasTouch;
     if (setup.hasTouch) await this.driver.setTouch(true);
     if (setup.locale) await this.driver.setLocale(setup.locale);
     if (setup.timezoneId) await this.driver.setTimezone(setup.timezoneId);
@@ -1467,6 +1474,15 @@ export class Page {
     };
   }
 
+  /** statius: throws unless the context has touch, as Playwright does. */
+  requireTouch(): void {
+    if (!this.hasTouch)
+      throw new StatiusError(
+        "ST_INVALID_ARGUMENT",
+        "The page does not support tap. Use hasTouch context option to enable touch support.",
+      );
+  }
+
   /** Holds `modifiers` down while `action` runs. */
   async withModifiers(
     modifiers: readonly Modifier[] | undefined,
@@ -2092,8 +2108,13 @@ export class Locator {
   dblclick(options: ClickOptions = {}): Promise<void> {
     return this.click({ ...options, clickCount: 2 });
   }
-  tap(options: ClickOptions = {}): Promise<void> {
-    return this.click(options);
+  async tap(options: ClickOptions = {}): Promise<void> {
+    this.pageRef.requireTouch();
+    const { x, y } = await this.actionPoint({ ...options, enabled: true });
+    if (options.trial) return;
+    await this.pageRef.withModifiers(options.modifiers, () =>
+      this.pageRef.touchscreen.tap(x, y),
+    );
   }
   async hover(options: ClickOptions = {}): Promise<void> {
     const { x, y } = await this.actionPoint(options);

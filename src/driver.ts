@@ -289,7 +289,7 @@ export interface PageDriver {
   mouse(input: MouseInput): Promise<void>;
   key(input: KeyInput): Promise<void>;
   insertText(text: string): Promise<void>;
-  tap(x: number, y: number): Promise<void>;
+  tap(x: number, y: number, modifiers: ModifierBits): Promise<void>;
   /** A PNG of the viewport, or of `clip` in viewport coordinates. */
   screenshot(clip: Box | null, fullPage: boolean): Promise<Uint8Array>;
   /**

@@ -48,9 +48,14 @@ export interface ClickInput extends MouseButtonOptions {
   readonly delay?: number;
 }
 
+export interface Touchscreen {
+  tap(x: number, y: number): Promise<void>;
+}
+
 interface Input {
   readonly keyboard: Keyboard;
   readonly mouse: Mouse;
+  readonly touchscreen: Touchscreen;
 }
 
 function resolveKey(name: string): KeyDefinition {
@@ -243,5 +248,9 @@ export function createInput(driver: PageDriver): Input {
     },
   };
 
-  return { keyboard, mouse };
+  const touchscreen: Touchscreen = {
+    tap: (x, y) => driver.tap(x, y, modifiers()),
+  };
+
+  return { keyboard, mouse, touchscreen };
 }

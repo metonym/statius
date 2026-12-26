@@ -1781,8 +1781,12 @@ async function createPage(
     async insertText(value) {
       await currentSession().send("Page.insertText", { text: value });
     },
-    async tap(x, y) {
-      await proxy("Input.dispatchTapEvent", { x, y, modifiers: 0 });
+    async tap(x, y, modifiers) {
+      await proxy("Input.dispatchTapEvent", {
+        x,
+        y,
+        modifiers: webkitModifiers(modifiers),
+      });
     },
     async screenshot(clip: Box | null, fullPage) {
       const page = await call(PAGE_METRICS, []);
