@@ -717,6 +717,11 @@ export class Page {
     return this.owner.testIdAttribute() ?? testIds.attribute;
   }
 
+  /** statius: `url` against the context's `baseURL`. */
+  resolveUrl(url: string): string {
+    return URL.parse(url, this.owner.baseUrl)?.href ?? url;
+  }
+
   /** The context's `request`: its cookies, both ways. */
   get request(): APIRequestContext {
     return this.contextRef().request;

@@ -564,12 +564,16 @@ function pageAssertions(
   isNot: boolean,
 ): PageAssertions {
   const matcher =
-    (name: string, read: () => Promise<string>) =>
+    (
+      name: string,
+      read: () => Promise<string>,
+      resolve = (value: string) => value,
+    ) =>
     async (expected: Pattern, options: TimeoutOption = {}): Promise<void> => {
       let actual = "";
       const matches = (value: string): boolean =>
         typeof expected === "string"
-          ? value === expected || value === URL.parse(expected, value)?.href
+          ? value === resolve(expected)
           : matchesPattern(value, expected);
       try {
         await poll(
@@ -593,7 +597,11 @@ function pageAssertions(
     get not() {
       return pageAssertions(page, mode, !isNot);
     },
-    toHaveURL: matcher("toHaveURL", () => Promise.resolve(page.url())),
+    toHaveURL: matcher(
+      "toHaveURL",
+      () => Promise.resolve(page.url()),
+      (url) => page.resolveUrl(url),
+    ),
     toHaveTitle: matcher("toHaveTitle", () => page.title()),
   };
 }
