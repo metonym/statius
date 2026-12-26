@@ -266,7 +266,7 @@ function labelTexts(el: Element): string[] {
   const ids = el.getAttribute("aria-labelledby");
   if (ids)
     for (const id of ids.split(WHITESPACE)) {
-      const ref = document.getElementById(id);
+      const ref = el.ownerDocument.getElementById(id);
       if (ref) texts.push(ref.textContent ?? "");
     }
   const labels = hasLabels(el) ? el.labels : null;
@@ -396,7 +396,7 @@ function errorMessage(el: Element): string {
   return normalize(
     ids
       .split(WHITESPACE)
-      .map((id) => document.getElementById(id)?.textContent ?? "")
+      .map((id) => el.ownerDocument.getElementById(id)?.textContent ?? "")
       .join(" "),
   );
 }
