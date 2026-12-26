@@ -248,7 +248,11 @@ interface Deadline extends Clock {
 
 class TestTimeout extends Error {}
 
-function createDeadline(timeoutMs: number, teardownMs: number): Deadline {
+function createDeadline(
+  timeoutMs: number,
+  teardownMs: number,
+  what = "this test",
+): Deadline {
   let limit = timeoutMs;
   let budget = timeoutMs;
   let started = performance.now();
@@ -261,7 +265,7 @@ function createDeadline(timeoutMs: number, teardownMs: number): Deadline {
     id = setTimeout(
       () => {
         expired.reject(
-          new TestTimeout(`this test timed out after ${String(ms)}ms`),
+          new TestTimeout(`${what} timed out after ${String(ms)}ms`),
         );
       },
       Math.max(0, started + ms - performance.now()),
@@ -354,6 +358,11 @@ function asFixtures<F>(record: unknown): F {
   return record as F;
 }
 
+interface StartedFixture {
+  readonly value: unknown;
+  readonly teardown: () => Promise<void>;
+}
+
 // compat: a Playwright fixture's teardown is the code after its `use`,
 // so the fixture runs up to `use` now and the rest waits for `teardown`.
 async function startFixture(
@@ -365,7 +374,7 @@ async function startFixture(
   ) => unknown,
   fixtures: Readonly<Record<string, unknown>>,
   info: TestInfo,
-): Promise<{ value: unknown; teardown: () => Promise<void> }> {
+): Promise<StartedFixture> {
   const ready = Promise.withResolvers<unknown>();
   const done = Promise.withResolvers<void>();
   const finished = (async () => {
@@ -463,30 +472,66 @@ export function createTest(mode: Mode): TestType<Fixtures> {
   const memBudgetMb = parseMemMb(env.STATIUS_MEM_MB);
   const file = Bun.main;
 
-  try {
-    bunAfterAll(async () => {
-      slots.close();
-      // Measured before the mode closes its pages, so the browser
-      // still holds what the file's tests made.
-      const mem =
-        memBudgetMb === null
-          ? null
-          : checkRunMemBudget(
-              measureRssMb(),
-              await session.browserMemory(),
-              memBudgetMb,
-            );
-      if (mem !== null) console.log(formatRunMemReport(mem));
+  const closeSession = async (): Promise<void> => {
+    slots.close();
+    // Measured before the mode closes its pages, so the browser
+    // still holds what the file's tests made.
+    const mem =
+      memBudgetMb === null
+        ? null
+        : checkRunMemBudget(
+            measureRssMb(),
+            await session.browserMemory(),
+            memBudgetMb,
+          );
+    if (mem !== null) console.log(formatRunMemReport(mem));
+    try {
+      await mode.dispose();
+    } finally {
+      await session.end();
+    }
+    if (mem !== null && !mem.pass)
+      throw new Error(
+        `statius: RSS ${mem.measuredMb} MB (test ${mem.testMb}, browser ${mem.browserMb ?? "unmeasured"}) passes the budget ${mem.budgetMb} MB`,
+      );
+  };
+
+  // compat: as in Playwright, the file's `afterAll` hooks run before its
+  // worker fixtures are torn down. bun test runs hooks in the order they
+  // were added, and this module's is added first, so it runs them itself.
+  const fileAfterAll: (() => Promise<void>)[] = [];
+  const workerSetups = new Map<FixtureDefinition, Promise<StartedFixture>>();
+  const endFile = async (): Promise<void> => {
+    const errors: unknown[] = [];
+    const finish = async (step: () => Promise<void>): Promise<void> => {
+      const deadline = createDeadline(
+        defaultTimeoutMs,
+        defaultTimeoutMs,
+        "a step after the file's tests",
+      );
       try {
-        await mode.dispose();
+        await deadline.race(step());
+      } catch (thrown) {
+        errors.push(thrown);
       } finally {
-        await session.end();
+        deadline.stop();
       }
-      if (mem !== null && !mem.pass)
-        throw new Error(
-          `statius: RSS ${mem.measuredMb} MB (test ${mem.testMb}, browser ${mem.browserMb ?? "unmeasured"}) passes the budget ${mem.budgetMb} MB`,
-        );
-    });
+    };
+    for (const hook of fileAfterAll) await finish(hook);
+    for (const setup of [...workerSetups.values()].reverse())
+      await finish(async () => (await setup).teardown());
+    await finish(closeSession);
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1)
+      throw new AggregateError(
+        errors,
+        errors.map((e) => errorText(e)).join("\n\n"),
+      );
+  };
+
+  try {
+    // Each step has its own limit, so bun test's is off.
+    bunAfterAll(endFile, 0);
   } catch {
     // A script that imports `chromium` from this module isn't under bun
     // test, so it registers no tests and has nothing to clean up.
@@ -585,6 +630,19 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     return defaultTimeoutMs;
   }
 
+  function startWorkerFixture(
+    definition: FixtureDefinition,
+    start: () => Promise<StartedFixture>,
+  ): Promise<StartedFixture> {
+    const running = workerSetups.get(definition);
+    if (running) return running;
+    const setup = start();
+    workerSetups.set(definition, setup);
+    // The next test tries again, as Playwright's new worker does.
+    setup.catch(() => workerSetups.delete(definition));
+    return setup;
+  }
+
   function register(
     title: string,
     detailsOrBody: TestDetails | TestBody<Fixtures>,
@@ -672,16 +730,27 @@ export function createTest(mode: Mode): TestType<Fixtures> {
           running.fixtures = asFixtures<Fixtures>(record);
           running.info = info;
         }
+        const workerRecord: Record<string, unknown> = { ...workerFixtures };
         for (const definition of definitions) {
           const { name: fixture, value, options } = definition;
+          const isWorker = options.scope === "worker";
           if (options.option && fixture in use) record[fixture] = use[fixture];
-          else if (isFixtureFunction(value)) {
+          else if (isFixtureFunction(value) && isWorker) {
+            const given = { ...workerRecord };
+            const started = await deadline.race(
+              startWorkerFixture(definition, () =>
+                startFixture(fixture, value, given, makeInfo([])),
+              ),
+            );
+            record[fixture] = started.value;
+          } else if (isFixtureFunction(value)) {
             const started = await acquire(
               startFixture(fixture, value, { ...record }, info),
               ({ teardown }) => teardown(),
             );
             record[fixture] = started.value;
           } else record[fixture] = value;
+          if (isWorker) workerRecord[fixture] = record[fixture];
         }
         fixtures = asFixtures<Fixtures>(record);
         for (const s of chain)
@@ -987,7 +1056,10 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       beforeEach: hook("beforeEach"),
       afterEach: hook("afterEach"),
       beforeAll: allHook((fn) => bunBeforeAll(fn)),
-      afterAll: allHook((fn) => bunAfterAll(fn)),
+      afterAll: allHook((fn) => {
+        if (state.current === root) fileAfterAll.push(fn);
+        else bunAfterAll(fn);
+      }),
       step: <T>(_title: string, body: () => T | Promise<T>): Promise<T> =>
         Promise.resolve().then(body),
       // compat: inside a test, Playwright's test.info() is that test's.
