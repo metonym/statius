@@ -588,6 +588,12 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       let skipped = false;
       let animated: readonly string[] = [];
       let fixtures: Fixtures | undefined;
+      // Before the fixtures start, so a `skip` in one ends this test.
+      const running = runningTest.getStore();
+      if (running) {
+        running.fixtures = asFixtures<Fixtures>(record);
+        running.info = info;
+      }
       try {
         for (const definition of definitions) {
           const { name: fixture, value, options } = definition;
@@ -604,11 +610,6 @@ export function createTest(mode: Mode): TestType<Fixtures> {
           } else record[fixture] = value;
         }
         fixtures = asFixtures<Fixtures>(record);
-        const running = runningTest.getStore();
-        if (running) {
-          running.fixtures = fixtures;
-          running.info = info;
-        }
         takeSoftErrors();
         for (const s of chain)
           for (const skip of s.skips)
