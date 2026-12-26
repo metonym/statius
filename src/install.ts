@@ -1,10 +1,11 @@
 // Downloads a pinned browser build into the cache and unpacks it, once:
 // a finished install leaves a marker file, and an interrupted one leaves
-// only a temporary folder the next install replaces.
+// only a temporary folder the next install removes.
 
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -26,6 +27,20 @@ export interface InstallResult {
   readonly path: string;
   /** False when the build was already there. */
   readonly downloaded: boolean;
+}
+
+// An install that was killed can't remove its folder, which is named by
+// its pid, so the next one does; one still running keeps its own.
+function removeAbandoned(root: string, prefix: string): void {
+  for (const name of readdirSync(root)) {
+    const pid = name.startsWith(prefix) ? Number(name.slice(prefix.length)) : 0;
+    if (!pid) continue;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      rmSync(join(root, name), { recursive: true, force: true });
+    }
+  }
 }
 
 async function download(url: string, archive: string): Promise<void> {
@@ -55,6 +70,7 @@ export async function installBrowser(
     return { browser: name, path: target, downloaded: false };
 
   mkdirSync(root, { recursive: true });
+  removeAbandoned(root, `${build.folder}.partial-`);
   const archive = join(tmpdir(), `statius-${build.folder}-${process.pid}.zip`);
   // Unpack beside the target, then rename it into place, so a target
   // folder is either complete or absent.
