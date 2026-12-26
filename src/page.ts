@@ -666,12 +666,7 @@ export class Page {
         const parsed = URL.parse(url);
         return parsed !== null && match(parsed);
       };
-    const { baseUrl } = this.owner;
-    const glob =
-      typeof match === "string" && baseUrl && !match.startsWith("*")
-        ? (URL.parse(match, baseUrl)?.href ?? match)
-        : match;
-    const pattern = toUrlPattern(glob);
+    const pattern = toUrlPattern(match, this.owner.baseUrl);
     return (url) => pattern.test(url);
   }
 
@@ -830,12 +825,7 @@ export class Page {
     match: UrlMatch<T>,
   ): (payload: T) => boolean | Promise<boolean> {
     if (typeof match === "function") return match;
-    const { baseUrl } = this.owner;
-    const glob =
-      typeof match === "string" && baseUrl && !match.startsWith("*")
-        ? (URL.parse(match, baseUrl)?.href ?? match)
-        : match;
-    const pattern = toUrlPattern(glob);
+    const pattern = toUrlPattern(match, this.owner.baseUrl);
     return (payload) => pattern.test(payload.url());
   }
 
@@ -1404,7 +1394,7 @@ export class Page {
   }
 
   async route(url: string | RegExp, handler: RouteHandler): Promise<void> {
-    this.routes.unshift(routeEntry(url, handler));
+    this.routes.unshift(routeEntry(url, handler, this.owner.baseUrl));
     await this.syncRoutes();
   }
 

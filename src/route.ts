@@ -116,8 +116,7 @@ const GLOB_TOKEN = /\\[^]|(?<=\/)\*{2,}\/|\*{2,}|[^]/g;
 // compat: Playwright's URL glob: `*` stops at a slash, `**` crosses
 // them, `/**/` also matches one slash, `{a,b}` is either, and `\`
 // escapes. Its `?` is a plain character.
-export function toUrlPattern(glob: string | RegExp): RegExp {
-  if (typeof glob !== "string") return glob;
+function compileGlob(glob: string): RegExp {
   const invalid = (what: string): StatiusError =>
     new StatiusError(
       "ST_INVALID_ARGUMENT",
@@ -145,6 +144,51 @@ export function toUrlPattern(glob: string | RegExp): RegExp {
   return new RegExp(`^${source}$`);
 }
 
+const GLOB_SYNTAX = /[*?{}\\]/;
+const SCHEME_SYNTAX = /[*{]/;
+const OPAQUE_SCHEME = /^(?:about|data|chrome|edge|file):/;
+
+// compat: Playwright resolves a glob against `baseURL` unless it starts
+// with `*`. A URL would encode the glob's syntax, so each segment that has
+// some is parsed as a stand-in and put back after.
+function resolveGlob(glob: string, baseUrl: string | undefined): string {
+  if (glob.startsWith("*") || OPAQUE_SCHEME.test(glob)) return glob;
+  const held = new Map<string, string>();
+  const hold = (text: string, standIn: string): string => {
+    if (text === "") return "";
+    held.set(standIn, text);
+    return standIn;
+  };
+  const plain = glob
+    .split("/")
+    .map((segment, i) => {
+      const isScheme = i === 0 && segment.endsWith(":");
+      const syntax = isScheme ? SCHEME_SYNTAX : GLOB_SYNTAX;
+      if (!syntax.test(segment)) return segment;
+      if (isScheme) return hold(segment, "http:");
+      const query = segment.indexOf("?");
+      const end = query === -1 ? segment.length : query;
+      return (
+        hold(segment.slice(0, end), `$_${i}_$`) +
+        hold(segment.slice(end), `?$_${i}_$`)
+      );
+    })
+    .join("/");
+  const url = URL.parse(plain, baseUrl);
+  let resolved = url?.href ?? plain;
+  for (const [standIn, text] of held)
+    resolved = resolved.replace(standIn, () =>
+      url?.origin.includes(standIn) ? text.toLowerCase() : text,
+    );
+  return resolved;
+}
+
+export function toUrlPattern(match: string | RegExp, baseUrl?: string): RegExp {
+  return typeof match === "string"
+    ? compileGlob(resolveGlob(match, baseUrl))
+    : match;
+}
+
 export type RouteHandler = (route: Route) => unknown;
 
 export interface RouteEntry {
@@ -158,10 +202,11 @@ export interface RouteEntry {
 export function routeEntry(
   url: string | RegExp,
   handler: RouteHandler,
+  baseUrl: string | undefined,
 ): RouteEntry {
   return {
     url,
-    pattern: toUrlPattern(url),
+    pattern: toUrlPattern(url, baseUrl),
     handler,
     inTest: AsyncLocalStorage.snapshot(),
   };

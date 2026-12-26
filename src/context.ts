@@ -724,7 +724,8 @@ export class BrowserContext implements PageContext {
    * later too; a page's own routes take precedence, as in Playwright.
    */
   async route(url: string | RegExp, handler: RouteHandler): Promise<void> {
-    this.routes.unshift(routeEntry(url, handler));
+    const baseUrl = this.options.baseURL ?? this.session.baseUrl;
+    this.routes.unshift(routeEntry(url, handler, baseUrl));
     await mapLimit(this.openPages, PAGES_AT_ONCE, (page) => page.syncRoutes());
   }
 
