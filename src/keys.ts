@@ -34,10 +34,14 @@ function named(
 }
 
 function toNamedKeys(): ReadonlyMap<string, KeyDefinition> {
+  const enter = named("Enter", "Enter", 13, { text: "\r" });
   const entries: [string, KeyDefinition][] = [
     ["Backspace", named("Backspace", "Backspace", 8)],
     ["Tab", named("Tab", "Tab", 9)],
-    ["Enter", named("Enter", "Enter", 13, { text: "\r" })],
+    ["Enter", enter],
+    // compat: Playwright's names for it too, so typed text can hold them.
+    ["\n", enter],
+    ["\r", enter],
     ["Shift", named("Shift", "ShiftLeft", 16, { location: 1 })],
     ["Control", named("Control", "ControlLeft", 17, { location: 1 })],
     ["Alt", named("Alt", "AltLeft", 18, { location: 1 })],
