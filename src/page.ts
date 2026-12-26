@@ -631,7 +631,7 @@ export class Page {
       typeof selector === "string"
         ? { name: selector, url: undefined }
         : selector;
-    const urlMatches = url === undefined ? null : this.frameUrlMatcher(url);
+    const urlMatches = url === undefined ? null : this.pageUrlMatcher(url);
     return (
       this.frames().find(
         (frame) =>
@@ -657,8 +657,9 @@ export class Page {
     return frame;
   }
 
-  // compat: Playwright's frame URL match, whose predicate takes a URL.
-  private frameUrlMatcher(
+  // compat: Playwright's page and frame URL match, whose predicate takes
+  // a URL.
+  private pageUrlMatcher(
     match: string | RegExp | ((url: URL) => boolean),
   ): (url: string) => boolean {
     if (typeof match === "function")
@@ -1032,15 +1033,9 @@ export class Page {
     url: string | RegExp,
     options: TimeoutOptions = {},
   ): Promise<void> {
+    const matches = this.pageUrlMatcher(url);
     await poll(
-      () => {
-        const current = this.url();
-        return Promise.resolve(
-          typeof url === "string"
-            ? current.endsWith(url) || current === url
-            : url.test(current),
-        );
-      },
+      () => Promise.resolve(matches(this.url())),
       options.timeout ?? ACTION_TIMEOUT_MS,
       `waitForURL(${String(url)})`,
     );
