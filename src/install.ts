@@ -28,6 +28,22 @@ export interface InstallResult {
   readonly downloaded: boolean;
 }
 
+async function download(url: string, archive: string): Promise<void> {
+  const response = await fetch(url);
+  if (!response.ok)
+    throw new StatiusError(
+      "ST_INSTALL_FAILED",
+      `download ${url}: HTTP ${response.status}`,
+    );
+  const expected = Number(response.headers.get("content-length") ?? 0);
+  const bytes = await Bun.write(archive, response);
+  if (expected && bytes !== expected)
+    throw new StatiusError(
+      "ST_INSTALL_FAILED",
+      `download ${url}: ${bytes} of ${expected} bytes`,
+    );
+}
+
 /** Installs `name` unless it is already installed, and returns where. */
 export async function installBrowser(
   name: BrowserName,
@@ -40,35 +56,25 @@ export async function installBrowser(
 
   mkdirSync(root, { recursive: true });
   const archive = join(tmpdir(), `statius-${build.folder}-${process.pid}.zip`);
-  const response = await fetch(build.url);
-  if (!response.ok)
-    throw new StatiusError(
-      "ST_INSTALL_FAILED",
-      `download ${build.url}: HTTP ${response.status}`,
-    );
-  const expected = Number(response.headers.get("content-length") ?? 0);
-  const bytes = await Bun.write(archive, response);
-  if (expected && bytes !== expected)
-    throw new StatiusError(
-      "ST_INSTALL_FAILED",
-      `download ${build.url}: ${bytes} of ${expected} bytes`,
-    );
-
   // Unpack beside the target, then rename it into place, so a target
   // folder is either complete or absent.
   const staging = `${target}.partial-${process.pid}`;
-  rmSync(staging, { recursive: true, force: true });
-  mkdirSync(staging, { recursive: true });
-  const unzip = Bun.spawnSync(["unzip", "-q", "-o", archive, "-d", staging], {
-    stdio: ["ignore", "ignore", "pipe"],
-  });
-  rmSync(archive, { force: true });
-  if (unzip.exitCode !== 0) {
+  try {
+    await download(build.url, archive);
     rmSync(staging, { recursive: true, force: true });
-    throw new StatiusError(
-      "ST_INSTALL_FAILED",
-      `unzip ${build.url}: ${unzip.stderr.toString().trim()}`,
-    );
+    mkdirSync(staging, { recursive: true });
+    const unzip = Bun.spawnSync(["unzip", "-q", "-o", archive, "-d", staging], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    if (unzip.exitCode !== 0) {
+      rmSync(staging, { recursive: true, force: true });
+      throw new StatiusError(
+        "ST_INSTALL_FAILED",
+        `unzip ${build.url}: ${unzip.stderr.toString().trim()}`,
+      );
+    }
+  } finally {
+    rmSync(archive, { force: true });
   }
   writeFileSync(join(staging, MARKER), "");
   rmSync(target, { recursive: true, force: true });
