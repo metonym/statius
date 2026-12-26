@@ -96,8 +96,11 @@ function createRequest(event: RequestEvent, from: Request | null): Tracked {
     postDataJSON() {
       if (body === null) return null;
       const text = body.toString("utf8");
-      // compat: Playwright reads a form body as its fields.
-      if (headers["content-type"] === "application/x-www-form-urlencoded")
+      // compat: Playwright reads a form body as its fields, with or
+      // without a charset after the type.
+      if (
+        headers["content-type"]?.includes("application/x-www-form-urlencoded")
+      )
         return Object.fromEntries(new URLSearchParams(text));
       try {
         const parsed: unknown = JSON.parse(text);
