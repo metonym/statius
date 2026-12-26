@@ -473,8 +473,11 @@ function createContext(
           })
           .catch(() => undefined);
       mkdirSync(keptDir, { recursive: true });
+      // Another worker may claim an entry as soon as its name shows, so it
+      // gets the name once it's whole.
+      const entry = join(keptDir, `${targetId}.json`);
       writeFileSync(
-        join(keptDir, `${targetId}.json`),
+        `${entry}.partial`,
         JSON.stringify({
           browserContextId,
           targetId,
@@ -482,6 +485,7 @@ function createContext(
           run: thisRun(),
         }),
       );
+      renameSync(`${entry}.partial`, entry);
       release();
       return Promise.resolve();
     },
