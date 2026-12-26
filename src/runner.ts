@@ -63,11 +63,14 @@ export interface Fixtures extends WorkerFixtures {
   readonly hasTouch: boolean;
 }
 
+interface Annotation {
+  readonly type: string;
+  readonly description?: string;
+}
+
 export interface TestDetails {
   readonly tag?: string | readonly string[];
-  readonly annotation?:
-    | { readonly type: string; readonly description?: string }
-    | readonly { readonly type: string; readonly description?: string }[];
+  readonly annotation?: Annotation | readonly Annotation[];
 }
 
 export type Condition<F> = boolean | ((fixtures: F) => boolean);
@@ -82,6 +85,7 @@ export interface TestInfo {
     readonly name: string;
     readonly use: { readonly viewport: Viewport; readonly baseURL: string };
   };
+  /** The test's annotations and its describes', outermost first. */
   readonly annotations: { type: string; description?: string }[];
   /** The test's tags and its describes', outermost first. */
   readonly tags: readonly string[];
@@ -209,6 +213,7 @@ interface Scope {
   readonly parent: Scope | null;
   readonly titles: readonly string[];
   readonly tags: readonly string[];
+  readonly annotations: readonly Annotation[];
   readonly beforeEach: TestBody<Fixtures>[];
   readonly afterEach: TestBody<Fixtures>[];
   use: UseOptions;
@@ -440,6 +445,10 @@ function tagsOf(details: TestDetails): readonly string[] {
   return typeof tag === "string" ? [tag] : tag;
 }
 
+function annotationsOf(details: TestDetails): readonly Annotation[] {
+  return details.annotation === undefined ? [] : [details.annotation].flat();
+}
+
 // compat: as in Playwright, a test carries its describes' tags,
 // outermost first, then its own, each once; they end its name, so
 // `-t @tag` selects it as `--grep @tag` does.
@@ -546,6 +555,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     parent: null,
     titles: [],
     tags: [],
+    annotations: [],
     beforeEach: [],
     afterEach: [],
     use: {},
@@ -576,6 +586,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
   function makeInfo(
     titlePath: readonly string[],
     tags: readonly string[] = [],
+    annotations: readonly Annotation[] = [],
   ): TestInfo {
     return {
       title: titlePath.at(-1) ?? "",
@@ -587,7 +598,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
         name: browserName,
         use: { viewport: DEFAULT_VIEWPORT, baseURL: baseUrl },
       },
-      annotations: [],
+      annotations: [...annotations],
       get timeout() {
         return runningTest.getStore()?.clock.timeoutMs() ?? defaultTimeoutMs;
       },
@@ -672,7 +683,10 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       recording: boolean,
       deadline: Deadline,
     ): Promise<Attempt> => {
-      const info = makeInfo([...chain.flatMap((s) => s.titles), title], tags);
+      const info = makeInfo([...chain.flatMap((s) => s.titles), title], tags, [
+        ...chain.flatMap((s) => s.annotations),
+        ...annotationsOf(details),
+      ]);
       const teardowns: (() => unknown)[] = [];
       let error: unknown;
       let skipped = false;
@@ -928,6 +942,7 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       parent,
       titles: title ? [title] : [],
       tags: tagsOf(details),
+      annotations: annotationsOf(details),
       beforeEach: [],
       afterEach: [],
       use: {},
