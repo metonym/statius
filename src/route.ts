@@ -3,7 +3,12 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import type { RouteDecision, RouteRequest } from "./driver.ts";
+import type {
+  AbortReason,
+  RequestOverrides,
+  RouteDecision,
+  RouteRequest,
+} from "./driver.ts";
 import { StatiusError } from "./errors.ts";
 import { errorText } from "./poll.ts";
 import { addSoftError } from "./soft-errors.ts";
@@ -25,6 +30,16 @@ export interface FulfillOptions {
   readonly response?: FetchedResponse;
 }
 
+export interface ContinueOptions {
+  /** Where the request goes instead, over the same protocol. */
+  readonly url?: string;
+  readonly method?: string;
+  /** Replaces the request's headers, except those the browser sets. */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** Text and bytes are sent as they are, anything else as JSON. */
+  readonly postData?: unknown;
+}
+
 export interface RouteRequestView {
   url(): string;
   method(): string;
@@ -37,8 +52,75 @@ export interface Route {
   /** The response the request would get, fetched from Bun. */
   fetch(): Promise<FetchedResponse>;
   fulfill(options: FulfillOptions): Promise<void>;
-  continue(): Promise<void>;
-  abort(): Promise<void>;
+  continue(options?: ContinueOptions): Promise<void>;
+  /** Fails the request, by default with `"failed"`. */
+  abort(errorCode?: string): Promise<void>;
+}
+
+const GENERAL = "General";
+// compat: Playwright's error codes, with the reason each browser gives.
+const ABORT_REASONS: ReadonlyMap<string, AbortReason> = new Map([
+  ["aborted", { chromium: "Aborted", webkit: "Cancellation" }],
+  ["accessdenied", { chromium: "AccessDenied", webkit: "AccessControl" }],
+  ["addressunreachable", { chromium: "AddressUnreachable", webkit: GENERAL }],
+  ["blockedbyclient", { chromium: "BlockedByClient", webkit: "Cancellation" }],
+  ["blockedbyresponse", { chromium: "BlockedByResponse", webkit: GENERAL }],
+  ["connectionaborted", { chromium: "ConnectionAborted", webkit: GENERAL }],
+  ["connectionclosed", { chromium: "ConnectionClosed", webkit: GENERAL }],
+  ["connectionfailed", { chromium: "ConnectionFailed", webkit: GENERAL }],
+  ["connectionrefused", { chromium: "ConnectionRefused", webkit: GENERAL }],
+  ["connectionreset", { chromium: "ConnectionReset", webkit: GENERAL }],
+  [
+    "internetdisconnected",
+    { chromium: "InternetDisconnected", webkit: GENERAL },
+  ],
+  ["namenotresolved", { chromium: "NameNotResolved", webkit: GENERAL }],
+  ["timedout", { chromium: "TimedOut", webkit: "Timeout" }],
+  ["failed", { chromium: "Failed", webkit: GENERAL }],
+]);
+
+// compat: the headers Playwright leaves as the browser set them.
+const BROWSER_HEADER =
+  /^(?:accept-charset|accept-encoding|access-control-request-headers|access-control-request-method|connection|content-length|cookie|date|dnt|expect|host|keep-alive|origin|referer|set-cookie|te|trailer|transfer-encoding|upgrade|via|proxy-.*|sec-.*)$/i;
+
+function overrideHeaders(
+  original: Readonly<Record<string, string>>,
+  given: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const pick = (
+    headers: Readonly<Record<string, string>>,
+    fromBrowser: boolean,
+  ): Record<string, string> =>
+    Object.fromEntries(
+      Object.entries(headers).filter(
+        ([name]) => BROWSER_HEADER.test(name) === fromBrowser,
+      ),
+    );
+  return mergeHeaders(pick(checkHeaders(given), false), pick(original, true));
+}
+
+function toOverrides(
+  request: RouteRequest,
+  { url, method, headers, postData }: ContinueOptions,
+): RequestOverrides {
+  if (
+    url !== undefined &&
+    URL.parse(url)?.protocol !== new URL(request.url).protocol
+  )
+    throw new StatiusError(
+      "ST_INVALID_ARGUMENT",
+      `route.continue: "${url}" must be a full URL with the request's protocol`,
+    );
+  const isRaw = typeof postData === "string" || postData instanceof Uint8Array;
+  return {
+    url,
+    method,
+    headers: headers && overrideHeaders(request.headers, headers),
+    postData:
+      postData === undefined
+        ? undefined
+        : Buffer.from(isRaw ? postData : JSON.stringify(postData)),
+  };
 }
 
 // The body changed, so the original's length and encoding no longer hold.
@@ -98,12 +180,18 @@ function createRoute(request: RouteRequest): {
       });
       await decision;
     },
-    async continue() {
-      decide({ kind: "continue" });
+    async continue(options = {}) {
+      decide({ kind: "continue", overrides: toOverrides(request, options) });
       await decision;
     },
-    async abort() {
-      decide({ kind: "abort" });
+    async abort(errorCode = "failed") {
+      const reason = ABORT_REASONS.get(errorCode);
+      if (!reason)
+        throw new StatiusError(
+          "ST_INVALID_ARGUMENT",
+          `Unknown error code: ${errorCode}`,
+        );
+      decide({ kind: "abort", reason });
       await decision;
     },
   };

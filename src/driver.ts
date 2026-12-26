@@ -77,9 +77,24 @@ export interface RouteRequest {
   readonly postData: string | null;
 }
 
+/** What to change in a request that goes on to the server. */
+export interface RequestOverrides {
+  readonly url?: string | undefined;
+  readonly method?: string | undefined;
+  /** Every header the request carries, in place of its own. */
+  readonly headers?: Readonly<Record<string, string>> | undefined;
+  readonly postData?: Uint8Array | undefined;
+}
+
+/** Why an aborted request failed, as each browser names it. */
+export interface AbortReason {
+  readonly chromium: string;
+  readonly webkit: string;
+}
+
 export type RouteDecision =
-  | { readonly kind: "continue" }
-  | { readonly kind: "abort" }
+  | { readonly kind: "continue"; readonly overrides?: RequestOverrides }
+  | { readonly kind: "abort"; readonly reason: AbortReason }
   | {
       readonly kind: "fulfill";
       readonly status: number;

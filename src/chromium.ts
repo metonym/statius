@@ -1090,13 +1090,26 @@ async function openPage(
         ? await decide(routeRequest)
         : { kind: "continue" };
       switch (decision.kind) {
-        case "continue":
-          await direct("Fetch.continueRequest", { requestId });
+        case "continue": {
+          const { url, method, headers, postData } = decision.overrides ?? {};
+          await direct("Fetch.continueRequest", {
+            requestId,
+            url,
+            method,
+            // compat: Playwright leaves the cookies to the browser here.
+            headers:
+              headers &&
+              Object.entries(headers)
+                .filter(([name]) => name !== "cookie")
+                .map(([name, value]) => ({ name, value })),
+            postData: postData && Buffer.from(postData).toString("base64"),
+          });
           return;
+        }
         case "abort":
           await direct("Fetch.failRequest", {
             requestId,
-            errorReason: "Failed",
+            errorReason: decision.reason.chromium,
           });
           return;
         case "fulfill":

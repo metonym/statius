@@ -121,6 +121,7 @@ export {
   type StorageState,
 } from "./request.ts";
 export {
+  type ContinueOptions,
   type FetchedResponse,
   type FulfillOptions,
   type Route,

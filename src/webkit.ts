@@ -1387,13 +1387,21 @@ async function createPage(
     try {
       const decision = await decide(routeRequest);
       switch (decision.kind) {
-        case "continue":
-          await pass();
+        case "continue": {
+          const { url, method, headers, postData } = decision.overrides ?? {};
+          await session.send("Network.interceptWithRequest", {
+            requestId,
+            url,
+            method,
+            headers,
+            postData: postData && Buffer.from(postData).toString("base64"),
+          });
           return;
+        }
         case "abort":
           await session.send("Network.interceptRequestWithError", {
             requestId,
-            errorType: "General",
+            errorType: decision.reason.webkit,
           });
           return;
         case "fulfill": {
