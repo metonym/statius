@@ -110,16 +110,38 @@ function createRoute(request: RouteRequest): {
   return { route, decision };
 }
 
-const GLOB_SPECIAL = /[.+^${}()|[\]\\?]/g;
-const GLOB_STARS = /\*\*|\*/g;
+const REGEXP_SPECIAL = /[.+*^${}()|[\]\\?]/g;
+const GLOB_TOKEN = /\\[^]|(?<=\/)\*{2,}\/|\*{2,}|[^]/g;
 
-// compat: Playwright's URL glob, where `**` crosses slashes and
-// `*` doesn't.
+// compat: Playwright's URL glob: `*` stops at a slash, `**` crosses
+// them, `/**/` also matches one slash, `{a,b}` is either, and `\`
+// escapes. Its `?` is a plain character.
 export function toUrlPattern(glob: string | RegExp): RegExp {
   if (typeof glob !== "string") return glob;
-  const source = glob
-    .replace(GLOB_SPECIAL, "\\$&")
-    .replace(GLOB_STARS, (match) => (match === "**" ? ".*" : "[^/]*"));
+  const invalid = (what: string): StatiusError =>
+    new StatiusError(
+      "ST_INVALID_ARGUMENT",
+      `Invalid glob pattern ${JSON.stringify(glob)}: ${what}`,
+    );
+  let inGroup = false;
+  const source = glob.replace(GLOB_TOKEN, (token) => {
+    if (token === "*") return "[^/]*";
+    if (token.startsWith("**")) return token.endsWith("/") ? "(?:.+/)?" : ".*";
+    if (token === "{") {
+      if (inGroup) throw invalid("nested '{' is not supported");
+      inGroup = true;
+      return "(?:";
+    }
+    if (token === "}") {
+      if (!inGroup) throw invalid("unmatched '}'");
+      inGroup = false;
+      return ")";
+    }
+    if (token === "," && inGroup) return "|";
+    const text = token.length > 1 ? token.slice(1) : token;
+    return text.replace(REGEXP_SPECIAL, "\\$&");
+  });
+  if (inGroup) throw invalid("unmatched '{'");
   return new RegExp(`^${source}$`);
 }
 
