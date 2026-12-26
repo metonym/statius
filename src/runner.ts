@@ -521,6 +521,9 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     for (const setup of [...workerSetups.values()].reverse())
       await finish(async () => (await setup).teardown());
     await finish(closeSession);
+    // compat: as in Playwright, a soft failure in a `beforeAll` or
+    // `afterAll` lets the file go on, and still fails the run.
+    errors.push(...takeSoftErrors());
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1)
       throw new AggregateError(
