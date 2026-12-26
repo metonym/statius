@@ -747,13 +747,22 @@ function pollAssertions<T, M>(
   intervals: readonly number[],
   message: string | undefined,
   isNot: boolean,
+  soft: boolean,
   keys: MatcherKeys,
 ): PollAssertions<T> & CustomAssertions<M, true> {
   const target = bunExpect(undefined);
   return new Proxy(fromMatchers<T, M>(target), {
     get(_, key) {
       if (key === "not")
-        return pollAssertions(fn, timeoutMs, intervals, message, !isNot, keys);
+        return pollAssertions(
+          fn,
+          timeoutMs,
+          intervals,
+          message,
+          !isNot,
+          soft,
+          keys,
+        );
       const name = matcherKey(keys, key) ?? key;
       return async (...args: unknown[]): Promise<void> => {
         const deadline = nowMs() + timeoutMs;
@@ -781,7 +790,13 @@ function pollAssertions<T, M>(
           } catch (error) {
             last = error;
           }
-          if (nowMs() >= deadline) throw last;
+          if (nowMs() >= deadline) {
+            if (!soft) throw last;
+            addSoftError(
+              last instanceof Error ? last : new Error(errorText(last)),
+            );
+            return;
+          }
           await Bun.sleep(intervals[Math.min(i, intervals.length - 1)] ?? 1000);
         }
       };
@@ -849,6 +864,7 @@ function createExpect<M>(
         opts.intervals ?? BACKOFF_MS,
         opts.message,
         false,
+        soft,
         keys,
       );
     },
