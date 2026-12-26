@@ -9,13 +9,19 @@ export interface KeyDefinition {
   readonly text?: string;
   /** 1 for the left modifier keys, else 0. */
   readonly location: number;
+  /** What a character key gives with Shift held, which types it too. */
+  readonly shifted?: string;
 }
 
 function named(
   key: string,
   code: string,
   keyCode: number,
-  extra: { readonly text?: string; readonly location?: number } = {},
+  extra: {
+    readonly text?: string;
+    readonly location?: number;
+    readonly shifted?: string;
+  } = {},
 ): KeyDefinition {
   return {
     key,
@@ -23,6 +29,7 @@ function named(
     keyCode,
     location: extra.location ?? 0,
     ...(extra.text === undefined ? {} : { text: extra.text }),
+    ...(extra.shifted === undefined ? {} : { shifted: extra.shifted }),
   };
 }
 
@@ -83,15 +90,21 @@ export function findKey(name: string): KeyDefinition | null {
   if (name.length !== 1) return null;
   const upper = name.toUpperCase();
   if (upper >= "A" && upper <= "Z")
-    return named(name, `Key${upper}`, upper.charCodeAt(0), { text: name });
+    return named(name, `Key${upper}`, upper.charCodeAt(0), {
+      text: name,
+      shifted: upper,
+    });
   if (name >= "0" && name <= "9")
-    return named(name, `Digit${name}`, name.charCodeAt(0), { text: name });
+    return named(name, `Digit${name}`, name.charCodeAt(0), {
+      text: name,
+      shifted: DIGIT_SHIFT.charAt(Number(name)),
+    });
   const shifted = DIGIT_SHIFT.indexOf(name);
   if (shifted >= 0)
     return named(name, `Digit${shifted}`, 48 + shifted, { text: name });
   for (const [base, [code, keyCode, shift]] of PUNCTUATION)
     if (name === base || name === shift)
-      return named(name, code, keyCode, { text: name });
+      return named(name, code, keyCode, { text: name, shifted: shift });
   // Any other character types as text with no physical key.
   return named(name, "", 0, { text: name });
 }

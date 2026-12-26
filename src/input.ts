@@ -63,14 +63,16 @@ function resolveKey(name: string): KeyDefinition {
 }
 
 export function createInput(driver: PageDriver): Input {
+  // By code, since releasing Shift changes a held key's character.
   const pressed = new Set<string>();
+  const heldModifiers = new Set<string>();
   const buttons = new Set<MouseButton>();
   let pointerX = 0;
   let pointerY = 0;
 
   const modifiers = (): number => {
     let bits = 0;
-    for (const key of pressed) bits |= MODIFIER_BITS.get(key) ?? 0;
+    for (const key of heldModifiers) bits |= MODIFIER_BITS.get(key) ?? 0;
     return bits;
   };
   const buttonBits = (): number =>
@@ -78,13 +80,23 @@ export function createInput(driver: PageDriver): Input {
     (buttons.has("right") ? 2 : 0) |
     (buttons.has("middle") ? 4 : 0);
 
+  // compat: as in Playwright, a character key gives its shifted character
+  // while Shift is down.
+  const resolveHeld = (name: string): KeyDefinition => {
+    const key = resolveKey(name);
+    return key.shifted === undefined || !heldModifiers.has("Shift")
+      ? key
+      : { ...key, key: key.shifted, text: key.shifted };
+  };
+
   const keyboard: Keyboard = {
     async down(name) {
-      const key = resolveKey(name);
-      const autoRepeat = pressed.has(key.key);
-      pressed.add(key.key);
+      const key = resolveHeld(name);
+      const autoRepeat = pressed.has(key.code || key.key);
+      pressed.add(key.code || key.key);
+      if (MODIFIER_BITS.has(key.key)) heldModifiers.add(key.key);
       const shortcut = MODIFIER_ORDER.filter(
-        (held) => pressed.has(held) && held !== key.key,
+        (held) => heldModifiers.has(held) && held !== key.key,
       );
       const command = IS_MAC
         ? MAC_COMMANDS.get([...shortcut, key.key].join("+"))
@@ -107,8 +119,9 @@ export function createInput(driver: PageDriver): Input {
       });
     },
     async up(name) {
-      const key = resolveKey(name);
-      pressed.delete(key.key);
+      const key = resolveHeld(name);
+      pressed.delete(key.code || key.key);
+      heldModifiers.delete(key.key);
       await driver.key({
         type: "up",
         key: key.key,
