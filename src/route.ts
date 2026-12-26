@@ -1,8 +1,12 @@
 // Playwright's `Route`: one intercepted request, answered once by
 // continuing it, aborting it, or fulfilling it with a response.
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import type { RouteDecision, RouteRequest } from "./driver.ts";
 import { StatiusError } from "./errors.ts";
+import { errorText } from "./poll.ts";
+import { addSoftError } from "./soft-errors.ts";
 
 export interface FetchedResponse {
   status(): number;
@@ -125,13 +129,20 @@ export interface RouteEntry {
   readonly url: string | RegExp;
   readonly pattern: RegExp;
   readonly handler: RouteHandler;
+  /** Runs a function in the async context of the test that added this. */
+  readonly inTest: (run: () => unknown) => unknown;
 }
 
 export function routeEntry(
   url: string | RegExp,
   handler: RouteHandler,
 ): RouteEntry {
-  return { url, pattern: toUrlPattern(url), handler };
+  return {
+    url,
+    pattern: toUrlPattern(url),
+    handler,
+    inTest: AsyncLocalStorage.snapshot(),
+  };
 }
 
 // compat: as Playwright's `unroute`, a route goes when its URL is the
@@ -160,7 +171,19 @@ export async function decideRoute(
     const match = routes.find((r) => r.pattern.test(request.url));
     if (!match) continue;
     const { route, decision } = createRoute(request);
-    await match.handler(route);
+    // compat: as in Playwright, a handler that throws fails its test. A
+    // request arrives outside any test, so the error names the one that
+    // added the route, and the request goes on to the server.
+    try {
+      await match.inTest(() => match.handler(route));
+    } catch (thrown) {
+      match.inTest(() =>
+        addSoftError(
+          thrown instanceof Error ? thrown : new Error(errorText(thrown)),
+        ),
+      );
+      return { kind: "continue" };
+    }
     return decision;
   }
   return { kind: "continue" };

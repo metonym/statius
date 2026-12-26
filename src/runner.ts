@@ -610,7 +610,6 @@ export function createTest(mode: Mode): TestType<Fixtures> {
           } else record[fixture] = value;
         }
         fixtures = asFixtures<Fixtures>(record);
-        takeSoftErrors();
         for (const s of chain)
           for (const skip of s.skips)
             if (holds(skip.condition, fixtures))
@@ -639,21 +638,20 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       } finally {
         await mode.teardown(page);
       }
-      if (error !== undefined)
-        return {
-          error: error instanceof Error ? error : new Error(errorText(error)),
-          skipped,
-          animated,
-        };
       const soft = takeSoftErrors();
+      const thrown =
+        error === undefined || error instanceof Error
+          ? error
+          : new Error(errorText(error));
+      const errors = thrown ? [thrown, ...soft] : soft;
       return {
         error:
           soft.length > 0
             ? new AggregateError(
-                soft,
-                soft.map((e) => errorText(e)).join("\n\n"),
+                errors,
+                errors.map((e) => errorText(e)).join("\n\n"),
               )
-            : undefined,
+            : thrown,
         skipped,
         animated,
       };
