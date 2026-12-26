@@ -19,6 +19,8 @@ Where bun test or the browsers work differently, it does what follows.
   they apply to the tests after them.
   `STATIUS_TEST_TIMEOUT` sets the default, 30 s,
   and bun test's `--timeout` has no effect.
+  A test that times out still runs its `afterEach` hooks and teardowns,
+  which get a limit of their own.
 - **`testInfo.retry` is 0.**
   bun test's `--retry` doesn't say which attempt runs.
 - **Fixtures set up eagerly, in the order `extend` declared them.**

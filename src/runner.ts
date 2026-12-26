@@ -237,6 +237,58 @@ interface Clock {
   set(timeoutMs: number): void;
 }
 
+/** A test's limit, which each of its steps runs against. */
+interface Deadline extends Clock {
+  /** `step`'s result, or a throw once the test has timed out. */
+  race<T>(step: T | Promise<T>): Promise<T>;
+  /** After a timeout, gives the teardowns a budget of their own. */
+  restart(): void;
+  stop(): void;
+}
+
+class TestTimeout extends Error {}
+
+function createDeadline(timeoutMs: number, teardownMs: number): Deadline {
+  let limit = timeoutMs;
+  let budget = timeoutMs;
+  let started = performance.now();
+  let id: ReturnType<typeof setTimeout> | undefined;
+  let expired = Promise.withResolvers<never>();
+  const arm = (): void => {
+    clearTimeout(id);
+    if (budget <= 0) return;
+    const ms = budget;
+    id = setTimeout(
+      () => {
+        expired.reject(
+          new TestTimeout(`this test timed out after ${String(ms)}ms`),
+        );
+      },
+      Math.max(0, started + ms - performance.now()),
+    );
+  };
+  // The timer can fire while no step waits on it.
+  expired.promise.catch(() => undefined);
+  arm();
+  return {
+    timeoutMs: () => limit,
+    set: (next) => {
+      limit = next;
+      budget = next;
+      arm();
+    },
+    race: (step) => Promise.race([step, expired.promise]),
+    restart: () => {
+      budget = Math.max(limit, teardownMs);
+      started = performance.now();
+      expired = Promise.withResolvers<never>();
+      expired.promise.catch(() => undefined);
+      arm();
+    },
+    stop: () => clearTimeout(id),
+  };
+}
+
 // The running test's own state, in async context because parallel
 // tests share this module's process: each attempt carries its
 // fixtures, info and clock, and whichever test is asking reads its
@@ -557,56 +609,78 @@ export function createTest(mode: Mode): TestType<Fixtures> {
       use: UseOptions,
       timing: Timing | null,
       recording: boolean,
+      deadline: Deadline,
     ): Promise<Attempt> => {
       const info = makeInfo([...chain.flatMap((s) => s.titles), title], tags);
-      const { page, context } = await mode.setup(use, session);
-      // Every test, since a kept page may come from a file that differed.
-      await page.setMotion(use.motion ?? "real");
-      await page.setTiming(timing, recording);
-      const baseURL = use.baseURL ?? baseUrl;
-      // compat: as in Playwright, the fixture keeps its own jar, which
-      // starts from the `storageState` option.
-      const request = standaloneRequestContext({
-        ...(baseURL ? { baseURL } : {}),
-        ...(use.extraHTTPHeaders
-          ? { extraHTTPHeaders: use.extraHTTPHeaders }
-          : {}),
-        ...(use.storageState ? { storageState: use.storageState } : {}),
-      });
-      const record: Record<string, unknown> = {
-        ...workerFixtures,
-        page,
-        context,
-        request,
-        baseURL,
-        viewport: use.viewport === undefined ? DEFAULT_VIEWPORT : use.viewport,
-        isMobile: use.isMobile ?? false,
-        hasTouch: use.hasTouch ?? false,
-      };
-      const teardowns: (() => Promise<void>)[] = [() => request.dispose()];
+      const teardowns: (() => unknown)[] = [];
       let error: unknown;
       let skipped = false;
       let animated: readonly string[] = [];
       let fixtures: Fixtures | undefined;
-      // Before the fixtures start, so a `skip` in one ends this test.
-      const running = runningTest.getStore();
-      if (running) {
-        running.fixtures = asFixtures<Fixtures>(record);
-        running.info = info;
-      }
+      // What's still setting up when the test times out can't be stopped,
+      // so it's released once it's ready.
+      const acquire = async <T>(
+        setup: Promise<T>,
+        release: (value: T) => unknown,
+      ): Promise<T> => {
+        try {
+          const value = await deadline.race(setup);
+          teardowns.unshift(() => release(value));
+          return value;
+        } catch (thrown) {
+          setup.then(release).catch(() => undefined);
+          throw thrown;
+        }
+      };
       try {
+        const { page, context } = await acquire(
+          mode.setup(use, session),
+          (made) => mode.teardown(made.page),
+        );
+        if (recording)
+          teardowns.unshift(async () => {
+            if (error === undefined) animated = await page.animatedElements();
+          });
+        // Every test, since a kept page may come from a file that differed.
+        await deadline.race(page.setMotion(use.motion ?? "real"));
+        await deadline.race(page.setTiming(timing, recording));
+        const baseURL = use.baseURL ?? baseUrl;
+        // compat: as in Playwright, the fixture keeps its own jar, which
+        // starts from the `storageState` option.
+        const request = standaloneRequestContext({
+          ...(baseURL ? { baseURL } : {}),
+          ...(use.extraHTTPHeaders
+            ? { extraHTTPHeaders: use.extraHTTPHeaders }
+            : {}),
+          ...(use.storageState ? { storageState: use.storageState } : {}),
+        });
+        teardowns.unshift(() => request.dispose());
+        const record: Record<string, unknown> = {
+          ...workerFixtures,
+          page,
+          context,
+          request,
+          baseURL,
+          viewport:
+            use.viewport === undefined ? DEFAULT_VIEWPORT : use.viewport,
+          isMobile: use.isMobile ?? false,
+          hasTouch: use.hasTouch ?? false,
+        };
+        // Before the fixtures start, so a `skip` in one ends this test.
+        const running = runningTest.getStore();
+        if (running) {
+          running.fixtures = asFixtures<Fixtures>(record);
+          running.info = info;
+        }
         for (const definition of definitions) {
           const { name: fixture, value, options } = definition;
           if (options.option && fixture in use) record[fixture] = use[fixture];
           else if (isFixtureFunction(value)) {
-            const started = await startFixture(
-              fixture,
-              value,
-              { ...record },
-              info,
+            const started = await acquire(
+              startFixture(fixture, value, { ...record }, info),
+              ({ teardown }) => teardown(),
             );
             record[fixture] = started.value;
-            teardowns.unshift(started.teardown);
           } else record[fixture] = value;
         }
         fixtures = asFixtures<Fixtures>(record);
@@ -615,8 +689,9 @@ export function createTest(mode: Mode): TestType<Fixtures> {
             if (holds(skip.condition, fixtures))
               throw new SkipSignal(skip.reason);
         for (const s of chain)
-          for (const hook of s.beforeEach) await hook(fixtures, info);
-        await body(fixtures, info);
+          for (const hook of s.beforeEach)
+            await deadline.race(hook(fixtures, info));
+        await deadline.race(body(fixtures, info));
       } catch (thrown) {
         // bun test can't mark a running test skipped, so it reports a
         // pass; log it, or a skip that shouldn't happen hides as a pass.
@@ -626,13 +701,15 @@ export function createTest(mode: Mode): TestType<Fixtures> {
             `(skip) ${info.titlePath.join(" > ")}${thrown.message ? `: ${thrown.message}` : ""}`,
           );
         } else error = thrown;
+        if (thrown instanceof TestTimeout) deadline.restart();
       }
       // compat: as in Playwright, every hook and teardown runs, whatever
       // one before it threw, and the first error is the test's.
       const finish = async (step: () => unknown): Promise<void> => {
         try {
-          await step();
+          await deadline.race(step());
         } catch (thrown) {
+          if (thrown instanceof TestTimeout) deadline.restart();
           error ??= thrown;
         }
       };
@@ -642,11 +719,6 @@ export function createTest(mode: Mode): TestType<Fixtures> {
           for (const hook of s.afterEach) await finish(() => hook(given, info));
       }
       for (const teardown of teardowns) await finish(teardown);
-      if (recording)
-        await finish(async () => {
-          animated = await page.animatedElements();
-        });
-      await finish(() => mode.teardown(page));
       const soft = takeSoftErrors();
       const thrown =
         error === undefined || error instanceof Error
@@ -670,45 +742,20 @@ export function createTest(mode: Mode): TestType<Fixtures> {
     // `test.setTimeout` re-arms it, and under --timing a test checked
     // 2 + k times has the time of one per run. 0 is no limit.
     const timed = async (
-      ...args: Parameters<typeof attempt>
+      chain: readonly Scope[],
+      use: UseOptions,
+      timing: Timing | null,
+      recording: boolean,
     ): Promise<Attempt> => {
-      const started = performance.now();
-      const timer = Promise.withResolvers<Attempt>();
-      let limit = timeoutMs;
-      let id: ReturnType<typeof setTimeout> | undefined;
-      const arm = (): void => {
-        clearTimeout(id);
-        if (limit <= 0) return;
-        const ms = limit;
-        id = setTimeout(
-          () => {
-            timer.resolve({
-              error: new Error(`this test timed out after ${String(ms)}ms`),
-              skipped: false,
-              animated: [],
-            });
-          },
-          Math.max(0, started + ms - performance.now()),
-        );
-      };
-      const store: RunningTest = {
-        clock: {
-          timeoutMs: () => limit,
-          set: (next) => {
-            limit = next;
-            arm();
-          },
-        },
-      };
-      arm();
+      const clock = createDeadline(timeoutMs, defaultTimeoutMs);
       try {
         return await withSoftErrors(() =>
-          runningTest.run(store, () =>
-            Promise.race([attempt(...args), timer.promise]),
+          runningTest.run({ clock }, () =>
+            attempt(chain, use, timing, recording, clock),
           ),
         );
       } finally {
-        clearTimeout(id);
+        clock.stop();
       }
     };
     const run = async (): Promise<void> => {
