@@ -188,6 +188,19 @@ function matches(
   return v.toLowerCase().includes(e.toLowerCase());
 }
 
+// compat: Playwright collapses whitespace for the text matchers only; an
+// attribute, value, id or style must match as it is.
+function equals(
+  value: string,
+  expected: TextMatch,
+  ignoreCase = false,
+): boolean {
+  if (typeof expected !== "string") return matches(value, expected);
+  return ignoreCase
+    ? value.toLowerCase() === expected.toLowerCase()
+    : value === expected;
+}
+
 // toContainText: a substring, case-sensitive unless `ignoreCase`, as
 // Playwright matches it.
 function contains(
@@ -1083,16 +1096,13 @@ function assertElement(
       if (expected == null) return { pass: value !== null, actual: value };
       if (value === null) return fail(null);
       return {
-        pass: matches(value, toTextMatch(expected), true, ignoreCase),
+        pass: equals(value, toTextMatch(expected), ignoreCase),
         actual: value,
       };
     }
     case "toHaveCSS": {
       const value = cssValue(el, String(options.name));
-      return {
-        pass: matches(value, toTextMatch(expected), true),
-        actual: value,
-      };
+      return { pass: equals(value, toTextMatch(expected)), actual: value };
     }
     case "toBeFocused": {
       const f = isFocused(el);
@@ -1105,10 +1115,7 @@ function assertElement(
     }
     case "toHaveValue": {
       const value = valueOf(el);
-      return {
-        pass: matches(value, toTextMatch(expected), true),
-        actual: value,
-      };
+      return { pass: equals(value, toTextMatch(expected)), actual: value };
     }
     case "toHaveValues": {
       if (!isTag<HTMLSelectElement>(el, "SELECT"))
@@ -1121,7 +1128,7 @@ function assertElement(
           values.length === want.length &&
           values.every((v, i) => {
             const w = want[i];
-            return w !== undefined && matches(v, w, true);
+            return w !== undefined && equals(v, w);
           }),
         actual: values,
       };
@@ -1168,10 +1175,7 @@ function assertElement(
       };
     }
     case "toHaveId":
-      return {
-        pass: matches(el.id, toTextMatch(expected), true),
-        actual: el.id,
-      };
+      return { pass: equals(el.id, toTextMatch(expected)), actual: el.id };
     case "toHaveJSProperty": {
       const value: unknown = Reflect.get(el, String(options.name));
       return {
