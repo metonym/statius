@@ -305,6 +305,7 @@ export class BrowserContext implements PageContext {
   private readonly bindings = new Map<string, BindingCallback>();
   private extraHeaders: Readonly<Record<string, string>>;
   private settings: Settings;
+  private offline = false;
   private driver: Promise<ContextDriver> | null = null;
   private closed = false;
   private requestContext: APIRequestContext | null = null;
@@ -531,6 +532,7 @@ export class BrowserContext implements PageContext {
       await page.installBinding(name, popup !== null);
     await page.syncRoutes();
     if (Object.keys(this.extraHeaders).length > 0) await page.syncHeaders();
+    if (this.offline) await page.setOffline(true);
     return page;
   }
 
@@ -667,7 +669,9 @@ export class BrowserContext implements PageContext {
       );
   }
 
+  /** Takes every page offline, the ones opened later too. */
   async setOffline(offline: boolean): Promise<void> {
+    this.offline = offline;
     for (const page of this.openPages) await page.setOffline(offline);
   }
 
