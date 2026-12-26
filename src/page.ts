@@ -62,6 +62,7 @@ import type { APIRequestContext, StorageState } from "./request.ts";
 import {
   checkHeaders,
   decideRoute,
+  matchesPattern,
   mergeHeaders,
   removeRoutes,
   type RouteEntry,
@@ -668,7 +669,7 @@ export class Page {
         return parsed !== null && match(parsed);
       };
     const pattern = toUrlPattern(match, this.owner.baseUrl);
-    return (url) => pattern.test(url);
+    return (url) => matchesPattern(url, pattern);
   }
 
   /** statius: the context reports a popup this page opened through it. */
@@ -827,7 +828,7 @@ export class Page {
   ): (payload: T) => boolean | Promise<boolean> {
     if (typeof match === "function") return match;
     const pattern = toUrlPattern(match, this.owner.baseUrl);
-    return (payload) => pattern.test(payload.url());
+    return (payload) => matchesPattern(payload.url(), pattern);
   }
 
   /** Calls the page engine's `name` with `args`. */

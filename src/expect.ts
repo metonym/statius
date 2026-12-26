@@ -16,6 +16,7 @@ import { inPageError, StatiusError } from "./errors.ts";
 import { isRecord, text } from "./json.ts";
 import { Locator, Page } from "./page.ts";
 import { errorText, poll } from "./poll.ts";
+import { matchesPattern } from "./route.ts";
 import { addSoftError } from "./soft-errors.ts";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -569,7 +570,7 @@ function pageAssertions(
       const matches = (value: string): boolean =>
         typeof expected === "string"
           ? value === expected || value === URL.parse(expected, value)?.href
-          : expected.test(value);
+          : matchesPattern(value, expected);
       try {
         await poll(
           async () => {

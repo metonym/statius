@@ -183,6 +183,12 @@ function resolveGlob(glob: string, baseUrl: string | undefined): string {
   return resolved;
 }
 
+// `test()` starts a `g` or `y` RegExp where its last match ended, so the
+// same text would match only every other time.
+export function matchesPattern(text: string, pattern: RegExp): boolean {
+  return text.search(pattern) !== -1;
+}
+
 export function toUrlPattern(match: string | RegExp, baseUrl?: string): RegExp {
   return typeof match === "string"
     ? compileGlob(resolveGlob(match, baseUrl))
@@ -235,7 +241,7 @@ export async function decideRoute(
   ...routeLists: readonly (readonly RouteEntry[])[]
 ): Promise<RouteDecision> {
   for (const routes of routeLists) {
-    const match = routes.find((r) => r.pattern.test(request.url));
+    const match = routes.find((r) => matchesPattern(request.url, r.pattern));
     if (!match) continue;
     const { route, decision } = createRoute(request);
     // compat: as in Playwright, a handler that throws fails its test. A

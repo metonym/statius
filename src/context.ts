@@ -52,6 +52,7 @@ import {
 } from "./request.ts";
 import {
   checkHeaders,
+  matchesPattern,
   removeRoutes,
   type RouteEntry,
   routeEntry,
@@ -820,7 +821,9 @@ interface CookieFilter {
 
 function matches(filter: string | RegExp | undefined, value: string): boolean {
   if (filter === undefined) return true;
-  return typeof filter === "string" ? filter === value : filter.test(value);
+  return typeof filter === "string"
+    ? filter === value
+    : matchesPattern(value, filter);
 }
 
 // A source string, since it runs in the page; it skips an opaque origin,
