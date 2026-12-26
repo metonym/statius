@@ -628,6 +628,18 @@ export class BrowserContext implements PageContext {
   }
 
   /**
+   * statius: removes the init scripts from the context and its pages, and
+   * says if a page had any.
+   */
+  async clearInitScripts(): Promise<boolean> {
+    this.initScripts.length = 0;
+    let had = false;
+    for (const page of this.openPages)
+      if (await page.clearInitScripts()) had = true;
+    return had;
+  }
+
+  /**
    * `page.exposeBinding` for every page in the context, the ones opened
    * later too, popups included.
    */

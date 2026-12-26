@@ -458,6 +458,7 @@ export class Page {
   private routing = false;
   private extraHeaders: Readonly<Record<string, string>> = {};
   private closed = false;
+  private offline = false;
   private tracking = false;
   private scriptsEnabled = true;
   private motionRate = 1;
@@ -1243,9 +1244,11 @@ export class Page {
       .catch(() => undefined);
   }
 
-  async clearInitScripts(): Promise<void> {
-    for (const id of this.initScripts.splice(0))
-      await this.driver.removeInitScript(id);
+  /** statius: removes the added init scripts, and says if there were any. */
+  async clearInitScripts(): Promise<boolean> {
+    const ids = this.initScripts.splice(0);
+    for (const id of ids) await this.driver.removeInitScript(id);
+    return ids.length > 0;
   }
 
   async addStyleTag(options: {
@@ -1450,6 +1453,8 @@ export class Page {
   }
 
   async setOffline(offline: boolean): Promise<void> {
+    if (offline === this.offline) return;
+    this.offline = offline;
     await this.driver.setOffline(offline);
   }
 

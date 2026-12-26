@@ -337,6 +337,9 @@ export function hostSession(options: HostOptions): {
       await p.removeBindings();
       await slot?.context?.removeBindings();
       await p.setExtraHTTPHeaders({});
+      await slot?.context?.setOffline(false);
+      // The document they ran in keeps what they did.
+      if (slot && (await slot.context?.clearInitScripts())) slot.fresh = true;
       // Unmount, then let exit animations end: a portalled tooltip leaves
       // the page only after its fade, and the next test would find it.
       const hosted = await p.evaluate<boolean>(SETTLE);
@@ -359,7 +362,8 @@ export function hostSession(options: HostOptions): {
         contrast: null,
       });
       await slot?.context?.clearPermissions();
-      // The page a `freshPage` test changed isn't the next test's.
+      // The page a `freshPage` test or an init script changed isn't the
+      // next test's.
       if (slot?.fresh) await leaveHost(slot);
       if (slot) {
         slot.fresh = false;
