@@ -1292,6 +1292,18 @@ async function openPage(
     return callResult(reply);
   }
 
+  // Capturing past the viewport resizes the page for a moment, which it
+  // sees; Playwright asks for it only when the page overflows.
+  async function overflowsViewport(): Promise<boolean> {
+    const metrics = await send("Page.getLayoutMetrics");
+    const content = record(metrics, "cssContentSize");
+    const view = record(metrics, "cssLayoutViewport");
+    return (
+      (number(content, "width") ?? 0) > (number(view, "clientWidth") ?? 0) ||
+      (number(content, "height") ?? 0) > (number(view, "clientHeight") ?? 0)
+    );
+  }
+
   async function callInFrame(
     frameId: string,
     functionSource: string,
@@ -1564,7 +1576,7 @@ async function openPage(
       const reply = await send("Page.captureScreenshot", {
         format: "png",
         ...(pageClip ? { clip: pageClip } : {}),
-        captureBeyondViewport: fullPage,
+        captureBeyondViewport: fullPage && (await overflowsViewport()),
       });
       return Buffer.from(
         requireText(reply, "data", "captureScreenshot"),
