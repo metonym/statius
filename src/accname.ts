@@ -1,7 +1,8 @@
 // Roles, accessible names and descriptions as dom-accessibility-api 0.6.3
 // computes them, without the dependency: a test that matched a name under
 // it matches the same name here, quirks included (no pseudo-element
-// content, no placeholder, `section` and `header` mapped without context).
+// content, `section` and `header` mapped without context). A field it
+// leaves nameless takes its placeholder, as HTML-AAM and Playwright say.
 
 type Compute = "name" | "description";
 
@@ -90,6 +91,8 @@ const BUTTON = words("button");
 const CHOICE = words("combobox listbox");
 const MENU = words("menu");
 const TEXTBOX = words("textbox");
+// spec: the input types HTML-AAM names by their placeholder.
+const PLACEHOLDER_TYPES = words("text password number search tel email url");
 
 // Elements in an iframe come from its window, so `instanceof` against this
 // window's classes fails for them: compare node types and local names.
@@ -286,6 +289,14 @@ function textAlternative(root: Element, compute: Compute): string {
     return attr.value;
   }
 
+  function placeholder(el: Element): string | null {
+    const takesOne =
+      isLocal<HTMLTextAreaElement>(el, "textarea") ||
+      (isLocal<HTMLInputElement>(el, "input") &&
+        PLACEHOLDER_TYPES.has(el.type));
+    return takesOne ? useAttribute(el, "placeholder") : null;
+  }
+
   function fromContent(node: Node, embeddedInLabel: boolean): string {
     let text = "";
     for (const child of childrenForName(node)) {
@@ -474,7 +485,8 @@ function textAlternative(root: Element, compute: Compute): string {
     consulted.add(current);
     if (current.nodeType === Node.TEXT_NODE) return current.textContent || "";
     if (context.recursion) return fromContent(current, context.embeddedInLabel);
-    return (isElement(current) && useAttribute(current, "title")) || "";
+    if (!isElement(current)) return "";
+    return useAttribute(current, "title") ?? placeholder(current) ?? "";
   }
 
   return toFlat(
