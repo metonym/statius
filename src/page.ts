@@ -453,6 +453,8 @@ interface PageClock {
   runFor(duration: number | string): Promise<void>;
   fastForward(duration: number | string): Promise<void>;
   setSystemTime(time: number | string | Date): Promise<void>;
+  pauseAt(time: number | string | Date): Promise<void>;
+  resume(): Promise<void>;
 }
 
 /**
@@ -540,8 +542,10 @@ export class Page {
     this.clock = {
       install: async (options = {}) => {
         const time =
-          options.time === undefined ? null : new Date(options.time).getTime();
-        const call = `window.__statius?.installClock(${JSON.stringify(time ?? undefined) ?? ""})`;
+          options.time === undefined
+            ? "undefined"
+            : new Date(options.time).getTime();
+        const call = `window.__statius?.installClock(${time}, ${nowMs()})`;
         await this.addInitScript(call);
         await this.driver.call(EVAL_SOURCE, [call]);
       },
@@ -549,6 +553,15 @@ export class Page {
       fastForward: (duration) => this.engine("runClock", toClockMs(duration)),
       setSystemTime: (time) =>
         this.engine("setClockTime", new Date(time).getTime()),
+      pauseAt: async (time) => {
+        const at = new Date(time).getTime();
+        await this.engine("pauseClock", at, true);
+        await this.addInitScript(`window.__statius?.pauseClock(${at}, false)`);
+      },
+      resume: async () => {
+        await this.engine("resumeClock");
+        await this.addInitScript(`window.__statius?.resumeClock(${nowMs()})`);
+      },
     };
     driver.on("console", (event: ConsoleEvent) =>
       this.emit("console", {

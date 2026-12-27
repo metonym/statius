@@ -107,12 +107,14 @@ interface PageEngine {
   ) => Promise<Assertion | { error: string }>;
   boundingBox: (el: Element) => Box | null;
   checkedState: (el: Element) => boolean | "mixed";
-  installClock: (time?: number) => void;
+  installClock: (time?: number, installedAt?: number) => void;
   isDisabled: (el: Element) => boolean;
   isEditable: (el: Element) => boolean;
   isVisible: (el: Element) => boolean;
+  pauseClock: (time: number, strict: boolean) => Promise<void>;
   resolve: (steps: Step[], scope?: Element | Document) => Element[];
   resolveOne: (steps: Step[], describe: string) => Element | null;
+  resumeClock: (resumedAt?: number) => void;
   runClock: (ms: number) => Promise<void>;
   setClockTime: (time: number) => void;
   setMotionRate: (rate: number) => void;
@@ -1441,7 +1443,16 @@ interface FakeTimer {
 }
 
 interface ClockState {
-  now: number;
+  // Milliseconds since the install, which timers and performance.now
+  // count in; setSystemTime moves only `startTime`.
+  ticks: number;
+  startTime: number;
+  // The real time `ticks` last caught up with.
+  syncedAt: number;
+  paused: boolean;
+  // While `runClock` runs, real time doesn't move the clock.
+  held: boolean;
+  firing: boolean;
   timers: Map<number, FakeTimer>;
   nextId: number;
 }
@@ -1607,15 +1618,36 @@ function createMotion(timing: Timing): Pick<PageEngine, "setMotionRate"> {
   };
 }
 
-type Clock = Pick<PageEngine, "installClock" | "runClock" | "setClockTime">;
+type Clock = Pick<
+  PageEngine,
+  "installClock" | "pauseClock" | "resumeClock" | "runClock" | "setClockTime"
+>;
 
-function fakeTimers(c: ClockState): void {
+interface ClockDrive {
+  /** Brings the clock up to real time, unless something holds it. */
+  readonly sync: () => void;
+  /** Wakes the clock when its next timer is due, or by `at` if given. */
+  readonly schedule: (at?: number) => void;
+}
+
+// compat: a browser's setTimeout fires at once for a longer wait.
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+// compat: a timer set while another fires waits 1 ms at least, so a
+// `setTimeout(f, 0)` that sets itself again can't hold the clock at
+// one instant.
+function timerDelay(c: ClockState, ms: unknown): number {
+  return Math.max(c.firing ? 1 : 0, Number(ms) || 0);
+}
+
+function fakeTimers(c: ClockState, drive: ClockDrive): void {
   const add = (
     fn: unknown,
     ms: unknown,
     args: unknown[],
     everyMs = 0,
   ): number => {
+    drive.sync();
     const id = c.nextId++;
     const run =
       typeof fn === "function"
@@ -1625,12 +1657,10 @@ function fakeTimers(c: ClockState): void {
         : () => {
             globalThis.eval(String(fn));
           };
-    c.timers.set(id, {
-      id,
-      at: c.now + Math.max(0, Number(ms) || 0),
-      run,
-      everyMs,
-    });
+    const at = c.ticks + timerDelay(c, ms);
+    c.timers.set(id, { id, at, run, everyMs });
+    // The run that is firing timers looks for the next one itself.
+    if (!c.firing) drive.schedule(at);
     return id;
   };
   const clear = (id?: number): void => {
@@ -1662,34 +1692,146 @@ function fakeTimers(c: ClockState): void {
   Reflect.set(window, "cancelIdleCallback", clear);
 }
 
-// Playwright's page.clock: fake timers, Date and performance.now that move
-// only when a test runs the clock. The engine's own waits keep the real
-// timers captured at install.
+function firstDue(c: ClockState, target: number): FakeTimer | undefined {
+  let next: FakeTimer | undefined;
+  for (const t of c.timers.values())
+    if (
+      t.at <= target &&
+      (!next || t.at < next.at || (t.at === next.at && t.id < next.id))
+    )
+      next = t;
+  return next;
+}
+
+function isEngine(value: unknown): value is PageEngine {
+  return typeof value === "object" && value !== null && "pauseClock" in value;
+}
+
+// compat: Playwright's clock is one for a page and its iframes, so theirs
+// stop and start with it. Reading a cross-origin one throws.
+function frameEngines(): PageEngine[] {
+  return Array.from({ length: window.length }, (_, i) => i).flatMap((i) => {
+    try {
+      const engine: unknown = Reflect.get(window[i] ?? {}, "__statius");
+      return isEngine(engine) ? [engine] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+// compat: Playwright's page.clock: fake timers, Date and performance.now.
+// It flows with real time from its install, stands still once paused,
+// and moves by `runClock` alone while that runs. The engine's own waits
+// keep the real timers captured at install.
 function createClock(): Clock {
   const nativeSetTimeout = window.setTimeout.bind(window);
+  const nativeClearTimeout = window.clearTimeout.bind(window);
+  const nativeNow = performance.now.bind(performance);
+  const NativeDate = Date;
+  // Rounded, since Date.now() gives whole milliseconds.
+  const realNow = (): number => Math.floor(nativeNow());
   let clock: ClockState | null = null;
+  let drive: ClockDrive | null = null;
+  // invariant: one run at a time, so a `runClock` waits for the timers
+  // real time is firing, and holds real time off until it's done.
+  let running: Promise<void> = Promise.resolve();
+  const exclusive = (run: () => Promise<void>): Promise<void> => {
+    const done = running.then(run);
+    running = done.catch(() => undefined);
+    return done;
+  };
+
+  const installed = (action: string): ClockState => {
+    if (!clock) throw new Error(`call page.clock.install() before ${action}`);
+    return clock;
+  };
+
+  // Fires each timer due by `target` in time order, and lets the promises
+  // a timer starts settle before the next one, as they would in real time.
+  const runTo = async (c: ClockState, target: number): Promise<void> => {
+    for (;;) {
+      const next = firstDue(c, target);
+      if (!next) break;
+      c.ticks = Math.max(c.ticks, next.at);
+      if (next.everyMs) next.at += next.everyMs;
+      else c.timers.delete(next.id);
+      c.firing = true;
+      try {
+        next.run();
+      } catch (error) {
+        reportError(error);
+      }
+      await new Promise<void>((settle) => {
+        nativeSetTimeout(settle, 0);
+      });
+      c.firing = false;
+    }
+    c.ticks = Math.max(c.ticks, target);
+  };
+
+  const createDrive = (c: ClockState): ClockDrive => {
+    let pump: number | undefined;
+    let pumpAt = 0;
+    const sync = (): void => {
+      const now = realNow();
+      if (!c.paused && !c.held) c.ticks += now - c.syncedAt;
+      c.syncedAt = now;
+    };
+    const schedule = (at?: number): void => {
+      if (at !== undefined && pump !== undefined && at >= pumpAt) return;
+      nativeClearTimeout(pump);
+      pump = undefined;
+      const first = firstDue(c, Number.POSITIVE_INFINITY);
+      if (c.paused || c.held || !first) return;
+      pumpAt = first.at;
+      const wait = Math.min(Math.max(0, first.at - c.ticks), MAX_TIMEOUT_MS);
+      pump = nativeSetTimeout(() => {
+        pump = undefined;
+        void exclusive(async () => {
+          sync();
+          if (!c.paused) await runTo(c, c.ticks);
+        }).then(() => {
+          schedule();
+        });
+      }, wait);
+    };
+    return { sync, schedule };
+  };
 
   return {
-    installClock: (time?: number): void => {
+    installClock: (time?: number, installedAt?: number): void => {
       if (clock) return;
-      const NativeDate = Date;
+      const realTime = NativeDate.now();
+      // Zero for the test's own call. A document that loads after it starts
+      // late by the time since, so the clock runs on across pages.
+      const flowed = Math.max(0, realTime - (installedAt ?? realTime));
       const c: ClockState = {
-        now: time ?? NativeDate.now(),
+        ticks: 0,
+        startTime: time === undefined ? realTime : time + flowed,
+        syncedAt: realNow(),
+        paused: false,
+        held: false,
+        firing: false,
         timers: new Map(),
         nextId: 1,
       };
       clock = c;
+      const d = createDrive(c);
+      drive = d;
       const perfStart = performance.now();
-      const wallStart = c.now;
-      fakeTimers(c);
-      const fakeNow = (): number => c.now;
+      fakeTimers(c, d);
+      const fakeNow = (): number => {
+        d.sync();
+        return c.startTime + c.ticks;
+      };
       // A proxy instead of a subclass, so `new Date()` reads the fake time
       // while every other static and `instanceof` stay the native ones.
       const FakeDate = new Proxy(NativeDate, {
         construct: (target, args, newTarget): object => {
           const date: unknown = Reflect.construct(
             target,
-            args.length === 0 ? [c.now] : args,
+            args.length === 0 ? [fakeNow()] : args,
             newTarget,
           );
           if (typeof date !== "object" || date === null)
@@ -1700,45 +1842,67 @@ function createClock(): Clock {
           key === "now" ? fakeNow : Reflect.get(target, key, receiver),
       });
       Reflect.set(window, "Date", FakeDate);
-      performance.now = () => perfStart + (c.now - wallStart);
+      performance.now = () => {
+        d.sync();
+        return perfStart + c.ticks;
+      };
     },
 
-    // Moves the clock `ms` ahead, firing each timer that comes due in time
-    // order, and lets the promises a timer starts settle before the next
-    // one, as they would in real time.
-    runClock: async (ms: number): Promise<void> => {
-      const c = clock;
-      if (!c)
-        throw new Error("call page.clock.install() before running the clock");
-      const target = c.now + ms;
-      for (;;) {
-        let next: FakeTimer | undefined;
-        for (const t of c.timers.values())
-          if (
-            t.at <= target &&
-            (!next || t.at < next.at || (t.at === next.at && t.id < next.id))
-          )
-            next = t;
-        if (!next) break;
-        c.now = next.at;
-        if (next.everyMs) next.at += next.everyMs;
-        else c.timers.delete(next.id);
-        try {
-          next.run();
-        } catch (error) {
-          reportError(error);
-        }
-        await new Promise<void>((settle) => {
-          nativeSetTimeout(settle, 0);
+    // `strict` is a test's own call. A document that loads later, or an
+    // iframe a moment ahead of its page, only takes the time.
+    pauseClock: async (time: number, strict: boolean): Promise<void> => {
+      const c = installed("pausing the clock");
+      drive?.sync();
+      const past = c.startTime + c.ticks - time;
+      if (past > 0 && strict)
+        throw new Error(
+          `page.clock.pauseAt: the clock is ${past} ms past that time; install it at an earlier one`,
+        );
+      if (past > 0) c.startTime -= past;
+      c.paused = true;
+      const target = time - c.startTime;
+      const frames = frameEngines().map((f) => f.pauseClock(time, false));
+      if (firstDue(c, target))
+        await exclusive(async () => {
+          // compat: Playwright skips to the time, so an interval that came
+          // due many times over fires once.
+          for (const t of c.timers.values()) t.at = Math.max(t.at, target);
+          await runTo(c, target);
         });
-      }
-      c.now = target;
+      else c.ticks = target;
+      await Promise.all(frames);
+    },
+
+    // `resumedAt` is the real time of the resume, for a document that
+    // loads after it.
+    resumeClock: (resumedAt?: number): void => {
+      const c = installed("resuming the clock");
+      if (!c.paused) return;
+      drive?.sync();
+      if (resumedAt !== undefined)
+        c.startTime += Math.max(0, NativeDate.now() - resumedAt);
+      c.paused = false;
+      drive?.schedule();
+      for (const frame of frameEngines()) frame.resumeClock();
+    },
+
+    // Moves the clock `ms` ahead, holding real time off while it runs.
+    runClock: (ms: number): Promise<void> => {
+      const c = installed("running the clock");
+      return exclusive(async () => {
+        drive?.sync();
+        c.held = true;
+        await runTo(c, c.ticks + ms);
+        drive?.sync();
+        c.held = false;
+        drive?.schedule();
+      });
     },
 
     setClockTime: (time: number): void => {
-      if (!clock)
-        throw new Error("call page.clock.install() before setting its time");
-      clock.now = time;
+      const c = installed("setting its time");
+      drive?.sync();
+      c.startTime = time - c.ticks;
     },
   };
 }
@@ -1785,8 +1949,10 @@ export function installPageEngine(): void {
     isDisabled,
     isEditable,
     isVisible,
+    pauseClock: clock.pauseClock,
     resolve,
     resolveOne,
+    resumeClock: clock.resumeClock,
     runClock: clock.runClock,
     setClockTime: clock.setClockTime,
     setMotionRate: motion.setMotionRate,
