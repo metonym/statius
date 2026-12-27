@@ -922,16 +922,100 @@ async function actionPoint(
     typeof el.scrollIntoViewIfNeeded === "function"
   )
     Reflect.apply(el.scrollIntoViewIfNeeded, el, [true]);
-  const rect = el.getBoundingClientRect();
-  const { x, y } = opts.position
-    ? { x: rect.x + opts.position.x, y: rect.y + opts.position.y }
-    : visibleCenter(el, rect);
+  const target = (): { x: number; y: number } => {
+    const rect = el.getBoundingClientRect();
+    return opts.position
+      ? { x: rect.x + opts.position.x, y: rect.y + opts.position.y }
+      : visibleCenter(el, rect);
+  };
+  if (opts.position) {
+    const { x, y } = target();
+    const outer = frameOffset(el);
+    const shows =
+      isInViewport(el.ownerDocument, x, y) &&
+      isInViewport(document, x + outer.x, y + outer.y);
+    if (!shows || (!opts.force && interceptor(el, x, y) !== null))
+      scrollToPosition(el, opts.position);
+  }
+  const { x, y } = target();
   const offset = frameOffset(el);
   if (!opts.force) {
     const reason = interceptor(el, x, y);
     if (reason !== null) return { ok: false, reason };
   }
   return { ok: true, x: x + offset.x, y: y + offset.y };
+}
+
+function parentOf(el: Element): Element | null {
+  if (el.assignedSlot) return el.assignedSlot;
+  const parent = el.parentNode;
+  if (isElement(parent)) return parent;
+  return parent && "host" in parent && isElement(parent.host)
+    ? parent.host
+    : null;
+}
+
+// Zero for a point inside the box, since Playwright leaves it in place.
+function centering(at: number, start: number, size: number): number {
+  return at >= start && at < start + size ? 0 : at - start - size / 2;
+}
+
+// compat: Playwright scrolls to the point it clicks, which may be out of
+// view though its element shows. Each scroller the point is outside of
+// centers it, then the viewport does, then the same in the pages around
+// an iframe. A fixed element moves with none of them.
+function scrollToPosition(el: Element, at: { x: number; y: number }): void {
+  const point = (): { x: number; y: number } => {
+    const rect = el.getBoundingClientRect();
+    return { x: rect.x + at.x, y: rect.y + at.y };
+  };
+  for (
+    let node: Element | null = el;
+    node && getComputedStyle(node).position !== "fixed";
+    node = parentOf(node)
+  ) {
+    if (node === el || getComputedStyle(node).overflow === "visible") continue;
+    if (node === viewportOf(node.ownerDocument)) break;
+    const box = node.getBoundingClientRect();
+    const { x, y } = point();
+    node.scrollBy({
+      left: centering(x, box.x + node.clientLeft, node.clientWidth),
+      top: centering(y, box.y + node.clientTop, node.clientHeight),
+      behavior: "instant",
+    });
+  }
+  const { width, height } = viewportSize(el.ownerDocument);
+  const { x, y } = point();
+  viewportOf(el.ownerDocument).scrollBy({
+    left: centering(x, 0, width),
+    top: centering(y, 0, height),
+    behavior: "instant",
+  });
+  const view = el.ownerDocument.defaultView;
+  if (!view || view === window || !view.frameElement) return;
+  const frame = view.frameElement;
+  const inFrame = point();
+  scrollToPosition(frame, {
+    x: inFrame.x + frame.clientLeft,
+    y: inFrame.y + frame.clientTop,
+  });
+}
+
+function viewportOf(doc: Document): Element {
+  return doc.scrollingElement ?? doc.documentElement;
+}
+
+function viewportSize(doc: Document): { width: number; height: number } {
+  const view = viewportOf(doc);
+  return {
+    width: view.clientWidth || (doc.defaultView?.innerWidth ?? 0),
+    height: view.clientHeight || (doc.defaultView?.innerHeight ?? 0),
+  };
+}
+
+function isInViewport(doc: Document, x: number, y: number): boolean {
+  const { width, height } = viewportSize(doc);
+  return x >= 0 && y >= 0 && x < width && y < height;
 }
 
 // compat: Playwright clicks the center of the part of the box inside the
@@ -941,10 +1025,7 @@ async function actionPoint(
 // scrolling element's client box: the root's in standards mode, the
 // body's in quirks mode, without scrollbars in either.
 function visibleCenter(el: Element, rect: DOMRect): { x: number; y: number } {
-  const doc = el.ownerDocument;
-  const view = doc.scrollingElement ?? doc.documentElement;
-  const width = view.clientWidth || (doc.defaultView?.innerWidth ?? 0);
-  const height = view.clientHeight || (doc.defaultView?.innerHeight ?? 0);
+  const { width, height } = viewportSize(el.ownerDocument);
   const left = Math.max(rect.left, 0);
   const top = Math.max(rect.top, 0);
   const right = Math.min(rect.right, width);
