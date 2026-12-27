@@ -51,6 +51,7 @@ import {
   createInput,
   type Keyboard,
   type Mouse,
+  NEXT_FRAME,
   type Touchscreen,
 } from "./input.ts";
 import { isRecord, number, text } from "./json.ts";
@@ -87,8 +88,6 @@ export const DEFAULT_VIEWPORT: Viewport = { width: 1280, height: 720 };
 /** How long an action waits for its target by default, in milliseconds. */
 export const ACTION_TIMEOUT_MS = 10_000;
 const IS_MAC = process.platform === "darwin";
-const NEXT_FRAME =
-  "function () { return new Promise((r) => requestAnimationFrame(() => r(null))); }";
 const ENGINE_CALL =
   "function (name, ...args) { return window.__statius[name](...args); }";
 // `(0, eval)` is an indirect eval, so the source runs in the page's
@@ -1559,7 +1558,7 @@ const ADD_STYLE = `function (content, url) {
     }
     const style = document.createElement("style");
     style.textContent = content;
-    style.onload = () => requestAnimationFrame(() => resolve(null));
+    style.onload = () => (${NEXT_FRAME})().then(resolve);
     style.onerror = reject;
     document.head.append(style);
   });

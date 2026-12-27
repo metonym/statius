@@ -66,7 +66,7 @@ const SETTLE = `(async () => {
   });
   await Promise.race([
     Promise.all(finite.map((a) => a.finished.catch(() => undefined))),
-    new Promise((resolve) => setTimeout(resolve, 1000)),
+    window.__statius.wait(1000),
   ]);
   return host !== undefined;
 })()`;
@@ -88,15 +88,14 @@ export function hostMode(options: HostOptions): Mode {
 // measured it and their updates rendered, as a loaded page's have by
 // its first test.
 export async function settleMount(p: Page): Promise<void> {
-  await p.evaluate(() =>
-    document.fonts.ready.then(
-      () =>
-        new Promise<void>((resolve) => {
-          requestAnimationFrame(() => {
-            requestAnimationFrame(() => resolve());
-          });
-        }),
-    ),
+  await p.driver.call(
+    `async function () {
+      await document.fonts.ready;
+      await window.__statius.nextFrame();
+      await window.__statius.nextFrame();
+      return null;
+    }`,
+    [],
   );
 }
 

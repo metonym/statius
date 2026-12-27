@@ -111,6 +111,9 @@ interface PageEngine {
   isDisabled: (el: Element) => boolean;
   isEditable: (el: Element) => boolean;
   isVisible: (el: Element) => boolean;
+  nextFrame: () => Promise<void>;
+  /** Waits `ms` of real time, whatever a test does to the page's clock. */
+  wait: (ms: number) => Promise<void>;
   pauseClock: (time: number, strict: boolean) => Promise<void>;
   resolve: (steps: Step[], scope?: Element | Document) => Element[];
   resolveOne: (steps: Step[], describe: string) => Element | null;
@@ -691,6 +694,9 @@ function isFocused(el: Element): boolean {
 interface FramePacer {
   readonly isQuiet: () => boolean;
   readonly nextFrame: () => Promise<void>;
+  readonly wait: (ms: number) => Promise<void>;
+  /** performance.now(), whatever a test does to the page's clock. */
+  readonly now: () => number;
 }
 
 // Counts each observer instance while it observes anything, on the
@@ -729,6 +735,8 @@ function hasEnd(animation: Animation): boolean {
 function createFramePacer(): FramePacer {
   const nativeRaf = window.requestAnimationFrame.bind(window);
   const nativeCancelRaf = window.cancelAnimationFrame.bind(window);
+  const now = performance.now.bind(performance);
+  const nativeSetTimeout = window.setTimeout.bind(window);
   const pendingFrames = new Set<number>();
   let mutatedSinceFrame = false;
   let lastScroll = Number.NEGATIVE_INFINITY;
@@ -768,7 +776,7 @@ function createFramePacer(): FramePacer {
   addEventListener(
     "scroll",
     () => {
-      lastScroll = performance.now();
+      lastScroll = now();
     },
     { capture: true, passive: true },
   );
@@ -782,7 +790,7 @@ function createFramePacer(): FramePacer {
     isQuiet: () =>
       pendingFrames.size === 0 &&
       !(mutatedSinceFrame && observing.size > 0) &&
-      performance.now() - lastScroll > 100 &&
+      now() - lastScroll > 100 &&
       !document
         .getAnimations()
         .some((a) => a.playState === "running" && hasEnd(a)),
@@ -790,6 +798,11 @@ function createFramePacer(): FramePacer {
       new Promise<void>((resolveFrame) => {
         nativeRaf(() => resolveFrame());
       }),
+    wait: (ms) =>
+      new Promise<void>((settle) => {
+        nativeSetTimeout(settle, ms);
+      }),
+    now,
   };
 }
 
@@ -814,7 +827,7 @@ async function until<T>(
   done: (result: T) => boolean,
   timeout: number,
 ): Promise<T | { error: string }> {
-  const deadline = performance.now() + timeout;
+  const deadline = pacer.now() + timeout;
   let last: T | { error: string };
   for (;;) {
     try {
@@ -827,7 +840,7 @@ async function until<T>(
       // Playwright's 100 ms polling steps over.
       last = { error: String(e) };
     }
-    if (performance.now() >= deadline) return last;
+    if (pacer.now() >= deadline) return last;
     await pacer.nextFrame();
   }
 }
@@ -1949,6 +1962,7 @@ export function installPageEngine(): void {
     isDisabled,
     isEditable,
     isVisible,
+    nextFrame: pacer.nextFrame,
     pauseClock: clock.pauseClock,
     resolve,
     resolveOne,
@@ -1956,6 +1970,7 @@ export function installPageEngine(): void {
     runClock: clock.runClock,
     setClockTime: clock.setClockTime,
     setMotionRate: motion.setMotionRate,
+    wait: pacer.wait,
     setTiming: timing.setTiming,
     animatedElements: timing.animatedElements,
   };

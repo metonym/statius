@@ -15,8 +15,12 @@ import {
 const IS_MAC = process.platform === "darwin";
 // "Shift++" names the plus key: split on a plus that isn't the last.
 const COMBO_SPLIT = /\+(?!$)/;
-const NEXT_FRAME =
-  "function () { return new Promise((r) => requestAnimationFrame(() => r(null))); }";
+// The engine's frame, since a test's page.clock may hold the page's. The
+// blank page a context opens has no engine, and no clock either.
+export const NEXT_FRAME = `function () {
+  const frame = window.__statius?.nextFrame() ?? new Promise(requestAnimationFrame);
+  return frame.then(() => null);
+}`;
 
 export interface Keyboard {
   down(name: string): Promise<void>;

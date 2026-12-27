@@ -31,6 +31,7 @@ import type {
 } from "./driver.ts";
 import { hostPlatform, nowMs, processEnv } from "./env.ts";
 import { inPageError, StatiusError } from "./errors.ts";
+import { NEXT_FRAME } from "./input.ts";
 import {
   flag,
   isRecord,
@@ -451,15 +452,17 @@ function preference(
 const FONTS_READY_SETTLES = `(function () {
   const native = Object.getOwnPropertyDescriptor(FontFaceSet.prototype, "ready")?.get;
   if (!native) return;
+  const wait = window.setTimeout.bind(window);
+  const frame = window.requestAnimationFrame.bind(window);
   Object.defineProperty(FontFaceSet.prototype, "ready", {
     configurable: true,
     get() {
       const idle = new Promise((resolve) => {
         const poll = () => {
-          if ([...this].some((face) => face.status === "loading")) setTimeout(poll, 50);
+          if ([...this].some((face) => face.status === "loading")) wait(poll, 50);
           else resolve(this);
         };
-        requestAnimationFrame(() => requestAnimationFrame(poll));
+        frame(() => frame(poll));
       });
       return Promise.race([native.call(this), idle]);
     },
@@ -1730,10 +1733,7 @@ async function createPage(
       if (input.type === "wheel") {
         // Playwright lets the page's scrolling state settle a frame first.
         await currentSession().send("Page.updateScrollingState");
-        await call(
-          "function () { return new Promise(requestAnimationFrame).then(() => null); }",
-          [],
-        );
+        await call(NEXT_FRAME, []);
         await proxy("Input.dispatchWheelEvent", {
           x: input.x,
           y: input.y,
